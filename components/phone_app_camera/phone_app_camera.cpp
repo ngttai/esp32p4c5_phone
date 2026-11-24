@@ -19,6 +19,7 @@
 #include <unistd.h>
 #include "phone_paths.h"
 #include "driver/jpeg_encode.h"
+#include "phone_pixel.h"
 #include "driver/ppa.h"
 #include "esp_heap_caps.h"
 #include "esp_log.h"
@@ -132,7 +133,7 @@ bool render_preview(ppa_client_handle_t ppa, const Frame &f, const void *frame, 
     op.out.buffer_size = s_preview_size;
     op.out.pic_w = PREVIEW_W;
     op.out.pic_h = PREVIEW_H;
-    op.out.srm_cm = PPA_SRM_COLOR_MODE_RGB565;
+    op.out.srm_cm = PHONE_PX_PPA;
     op.rotation_angle = ROTATION;
     op.scale_x = f.scale;
     op.scale_y = f.scale;
@@ -458,7 +459,7 @@ void on_shutter(lv_event_t *)
 
 bool alloc_preview()
 {
-    s_preview_size = (static_cast<size_t>(PREVIEW_W) * PREVIEW_H * 2 + ALIGN - 1) & ~static_cast<size_t>(ALIGN - 1);
+    s_preview_size = (static_cast<size_t>(PREVIEW_W) * PREVIEW_H * PHONE_PX_BYTES + ALIGN - 1) & ~static_cast<size_t>(ALIGN - 1);
     for (int i = 0; i < 2; i++) {
         if (!s_preview[i]) {
             s_preview[i] = static_cast<uint8_t *>(heap_caps_aligned_calloc(ALIGN, 1, s_preview_size, MALLOC_CAP_SPIRAM));
@@ -469,11 +470,11 @@ bool alloc_preview()
         memset(s_preview[i], 0, s_preview_size);
         s_dsc[i] = {};
         s_dsc[i].header.magic = LV_IMAGE_HEADER_MAGIC;
-        s_dsc[i].header.cf = LV_COLOR_FORMAT_RGB565;
+        s_dsc[i].header.cf = PHONE_PX_LV;
         s_dsc[i].header.w = PREVIEW_W;
         s_dsc[i].header.h = PREVIEW_H;
-        s_dsc[i].header.stride = PREVIEW_W * 2;
-        s_dsc[i].data_size = PREVIEW_W * PREVIEW_H * 2;
+        s_dsc[i].header.stride = PREVIEW_W * PHONE_PX_BYTES;
+        s_dsc[i].data_size = PREVIEW_W * PREVIEW_H * PHONE_PX_BYTES;
         s_dsc[i].data = s_preview[i];
     }
     return true;

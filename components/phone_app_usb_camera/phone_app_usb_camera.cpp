@@ -19,6 +19,7 @@
 #include <unistd.h>
 #include "phone_paths.h"
 #include "driver/jpeg_decode.h"
+#include "phone_pixel.h"
 #include "driver/ppa.h"
 #include "esp_heap_caps.h"
 #include "esp_log.h"
@@ -107,11 +108,11 @@ void fill_dsc(lv_image_dsc_t &dsc, const uint8_t *data, int w, int h)
 {
     dsc = {};
     dsc.header.magic = LV_IMAGE_HEADER_MAGIC;
-    dsc.header.cf = LV_COLOR_FORMAT_RGB565;
+    dsc.header.cf = PHONE_PX_LV;
     dsc.header.w = w;
     dsc.header.h = h;
-    dsc.header.stride = w * 2;
-    dsc.data_size = w * h * 2;
+    dsc.header.stride = w * PHONE_PX_BYTES;
+    dsc.data_size = w * h * PHONE_PX_BYTES;
     dsc.data = data;
 }
 
@@ -352,7 +353,7 @@ void worker(void *)
                     op.out.buffer_size = s_out_size;
                     op.out.pic_w = out_w;
                     op.out.pic_h = out_h;
-                    op.out.srm_cm = PPA_SRM_COLOR_MODE_RGB565;
+                    op.out.srm_cm = PHONE_PX_PPA;
                     op.rotation_angle = turned ? PPA_SRM_ROTATION_ANGLE_90 : PPA_SRM_ROTATION_ANGLE_0;
                     op.scale_x = steps / 16.0f;
                     op.scale_y = steps / 16.0f;
@@ -663,7 +664,7 @@ bool alloc_out()
 {
     /* room for the picture in either orientation */
     const int side = s_area_w > s_area_h ? s_area_w : s_area_h;
-    s_out_size = align_up(static_cast<size_t>(s_area_w) * side * 2);
+    s_out_size = align_up(static_cast<size_t>(s_area_w) * side * PHONE_PX_BYTES);
     for (auto &buf : s_out) {
         if (!buf) {
             buf = static_cast<uint8_t *>(heap_caps_aligned_calloc(ALIGN, 1, s_out_size, MALLOC_CAP_SPIRAM));
