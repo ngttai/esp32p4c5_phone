@@ -6,6 +6,9 @@
  * the full frame (the center 1/zoom of it), rotated by the PPA and compressed by the hardware JPEG
  * encoder; its thumbnail opens a viewer, over the running camera, where it can be deleted.
  *
+ * Video mode records the preview's field of view to an AVI file (Motion JPEG, 720 x 1280, about 20 fps, sound
+ * from the microphones; phone_avi.cpp) in Videos/, which the Video app plays; the flash lights while recording.
+ *
  * Top bar: flash (the RGB LED of the board, white), self timer (off, 3 or 10 s) and a grid of thirds,
  * remembered. Zoom 1x, 2x, 4x crops the sensor frame.
  *
@@ -28,6 +31,7 @@
 #include "driver/ppa.h"
 #include "esp_heap_caps.h"
 #include "esp_log.h"
+#include "esp_timer.h"
 #include "esp_video_device.h"
 #include "freertos/FreeRTOS.h"
 #include "freertos/semphr.h"
@@ -47,6 +51,7 @@
 #include "phone_lock.h"
 #include "phone_storage.h"
 #include "phone_app_camera.hpp"
+#include "phone_avi.h"
 
 #define APP_NAME "Máy ảnh"
 
@@ -63,10 +68,12 @@ const char *TAG = "phone_cam";
 
 constexpr int PREVIEW_W = 480;              // preview area on the screen (portrait, 3:4)
 constexpr int PREVIEW_H = 640;
+/* The sensor runs at 1280 x 720 (sdkconfig): at 1080p the two 4 MB buffers of the driver did not always fit
+ * once other apps had used the PSRAM, and video reached only ~8 frames a second */
 constexpr int BUFS = 2;                     // V4L2 frame buffers
 constexpr int ALIGN = 128;                  // L2 cache line, required for PPA output buffers
 constexpr const char *PHOTO_DIR = PHONE_SD_DCIM;
-constexpr size_t JPEG_MAX = 768 * 1024;     // PSRAM is tight; a busy 1080p photo over it is encoded again, lower
+constexpr size_t JPEG_MAX = 768 * 1024;     // a busy photo over it is encoded again at a lower quality
 constexpr int JPEG_QUALITIES[] = {90, 80, 65};
 constexpr int MCU = 16;                     // the encoder takes photo sides that are multiples of this
 constexpr int THUMB = 72;                   // thumbnail of the last photo
@@ -75,12 +82,20 @@ constexpr uint32_t FLASH_LEAD_MS = 300;     // LED on before the frame is taken,
 constexpr int TIMERS_S[] = {0, 3, 10};
 constexpr const char *LED_OWNER = "Camera";
 constexpr uint32_t ACCENT = 0xFFCC00;
+constexpr const char *VIDEO_DIR = PHONE_SD_ROOT "/Videos";
+constexpr int VIDEO_W = 720, VIDEO_H = 1280;        // recorded upright, like the phone is held
+constexpr float VIDEO_SCALE = 1.0f;                 // the whole 1280 x 720 sensor frame (zoom 1x)
+constexpr int64_t VIDEO_FRAME_US = 48000;           // at most about 20 frames a second
+constexpr uint32_t VIDEO_MAX_S = 600;
+constexpr int64_t VIDEO_MIN_FREE = 50 * 1024 * 1024;
 /* How the sensor image is turned to stand upright on the portrait screen (counter-clockwise) */
 constexpr ppa_srm_rotation_angle_t ROTATION = PPA_SRM_ROTATION_ANGLE_90;
 constexpr bool MIRROR_X = false;
 
 enum State { ST_STARTING, ST_RUNNING, ST_ERROR, ST_STOPPED };
 enum Shot { SHOT_NONE, SHOT_REQUESTED, SHOT_SAVED, SHOT_FAILED, SHOT_NO_CARD };
+enum Rec { REC_OFF, REC_START, REC_ON, REC_STOP };
+enum RecResult { RESULT_NONE, RESULT_SAVED, RESULT_FAILED, RESULT_NO_CARD, RESULT_FULL };
 
 lv_obj_t *s_root;
 lv_obj_t *s_img;
@@ -105,6 +120,11 @@ uint32_t s_msg_until;           // LVGL tick until which the last photo message 
 uint8_t *s_jpg;
 size_t s_jpg_size;
 std::atomic<int> s_zoom{1};
+std::atomic<int> s_rec{REC_OFF};
+std::atomic<int> s_rec_result{RESULT_NONE};
+std::atomic<uint32_t> s_rec_ms{0};
+/* where the picture of the viewer is in s_shot_path: a video shows its first frame (len 0: the whole file) */
+uint32_t s_view_off, s_view_len;
 /* The viewer is up: the sensor stream is paused and one of its buffers is lent to the viewer */
 std::atomic<bool> s_hold{false};
 std::atomic<uint8_t *> s_spare{nullptr};
@@ -128,6 +148,8 @@ uint32_t s_count_end;           // LVGL tick at the end of the countdown, 0 none
 int s_count_shown;
 uint32_t s_fire_at;             // LVGL tick to take the photo (flash lead), 0 none
 uint32_t s_delete_armed;        // LVGL tick until which a second tap deletes
+bool s_video_mode;
+lv_obj_t *s_mode_lbl[2], *s_rec_pill, *s_rec_lbl, *s_rec_dot;
 
 struct Frame {
     int w, h;                   // sensor frame
@@ -326,6 +348,7 @@ int take_photo(ppa_client_handle_t ppa, const Frame &f, const void *frame, uint8
                 if (fclose(file) == 0 && ok) {
                     strlcpy(s_shot_name, strrchr(path, '/') + 1, sizeof(s_shot_name));
                     strlcpy(s_shot_path, path, sizeof(s_shot_path));
+                    s_view_off = s_view_len = 0;
                     ESP_LOGI(TAG, "saved %s (%lu bytes, %d x %d, zoom %dx)", path, static_cast<unsigned long>(len), w, h, zoom);
                     make_thumb(ppa, spare, w, h);
                     result = SHOT_SAVED;
@@ -363,6 +386,188 @@ void free_jpeg_buffer()
 {
     free(s_jpg);
     s_jpg = nullptr;
+}
+
+/* ---- video (worker task) ---- */
+
+struct Video {
+    uint8_t *frame;             // rotated and scaled picture for the encoder
+    size_t frame_size;
+    jpeg_encoder_handle_t enc;
+    int64_t start_us, next_us, free_check_us;
+    char path[64];
+    bool thumbed;
+    uint32_t frames;
+    int64_t ppa_us, enc_us, write_us, bytes;     // totals, logged at the end
+} s_video;
+
+void video_path(char *path, size_t size)
+{
+    time_t now = time(nullptr);
+    struct tm tm;
+    localtime_r(&now, &tm);
+    struct stat st;
+    if (tm.tm_year + 1900 >= 2024) {
+        char stamp[24];
+        strftime(stamp, sizeof(stamp), "%Y%m%d_%H%M%S", &tm);
+        snprintf(path, size, "%s/VID_%s.avi", VIDEO_DIR, stamp);
+        return;
+    }
+    int n = phone_pref_get("cam_v", 0);
+    do {
+        snprintf(path, size, "%s/VID_%04d.avi", VIDEO_DIR, ++n);
+    } while (stat(path, &st) == 0 && n < 9999);
+    phone_pref_set("cam_v", n);
+}
+
+int64_t card_free()
+{
+    uint64_t total = 0, free_bytes = 0;
+    if (phone_storage_get(&total, &free_bytes) != PHONE_STORAGE_MOUNTED) {
+        return -1;
+    }
+    return static_cast<int64_t>(free_bytes);
+}
+
+void video_release()
+{
+    if (s_video.enc) {
+        jpeg_del_encoder_engine(s_video.enc);
+    }
+    free(s_video.frame);
+    s_video = {};
+    phone_storage_release(LED_OWNER);
+}
+
+RecResult video_start()
+{
+    if (card_free() < VIDEO_MIN_FREE) {
+        return phone_storage_get(nullptr, nullptr) == PHONE_STORAGE_MOUNTED ? RESULT_FULL : RESULT_NO_CARD;
+    }
+    phone_storage_hold(LED_OWNER);          /* the file stays open: no USB drive meanwhile */
+    s_video = {};
+    const jpeg_encode_memory_alloc_cfg_t in_cfg = {.buffer_direction = JPEG_ENC_ALLOC_INPUT_BUFFER};
+    s_video.frame = static_cast<uint8_t *>(jpeg_alloc_encoder_mem(VIDEO_W * VIDEO_H * 2, &in_cfg, &s_video.frame_size));
+    const jpeg_encode_engine_cfg_t eng_cfg = {.intr_priority = 0, .timeout_ms = 1000};
+    mkdir(VIDEO_DIR, 0775);
+    video_path(s_video.path, sizeof(s_video.path));
+    if (!s_video.frame || !s_jpg || jpeg_new_encoder_engine(&eng_cfg, &s_video.enc) != ESP_OK ||
+            !phone_avi_open(s_video.path, VIDEO_W, VIDEO_H)) {
+        ESP_LOGE(TAG, "cannot start recording %s", s_video.path);
+        video_release();
+        return RESULT_FAILED;
+    }
+    ESP_LOGI(TAG, "recording %s", s_video.path);
+    s_video.start_us = s_video.next_us = s_video.free_check_us = esp_timer_get_time();
+    s_rec_ms = 0;
+    return RESULT_NONE;
+}
+
+/* One sensor frame of the video; false when the recording has to end */
+bool video_frame(ppa_client_handle_t ppa, const Frame &f, const void *frame, RecResult *why)
+{
+    const int64_t now = esp_timer_get_time();
+    s_rec_ms = static_cast<uint32_t>((now - s_video.start_us) / 1000);
+    if (now < s_video.next_us) {
+        return true;
+    }
+    s_video.next_us += VIDEO_FRAME_US;
+    if (s_video.next_us < now) {
+        s_video.next_us = now;
+    }
+    const int zoom = s_zoom;
+    const float scale = VIDEO_SCALE * zoom;
+    ppa_srm_oper_config_t op = {};
+    op.in.buffer = frame;
+    op.in.pic_w = f.w;
+    op.in.pic_h = f.h;
+    op.in.block_w = static_cast<int>(VIDEO_H / scale);       // turned: the sensor width becomes the height
+    op.in.block_h = static_cast<int>(VIDEO_W / scale);
+    if (op.in.block_w > static_cast<uint32_t>(f.w)) {
+        op.in.block_w = f.w;
+    }
+    op.in.block_offset_x = ((f.w - op.in.block_w) / 2) & ~1;
+    op.in.block_offset_y = ((f.h - op.in.block_h) / 2) & ~1;
+    op.in.srm_cm = PPA_SRM_COLOR_MODE_RGB565;
+    op.out.buffer = s_video.frame;
+    op.out.buffer_size = s_video.frame_size;
+    op.out.pic_w = VIDEO_W;
+    op.out.pic_h = VIDEO_H;
+    op.out.srm_cm = PPA_SRM_COLOR_MODE_RGB565;
+    op.rotation_angle = ROTATION;
+    op.scale_x = scale;
+    op.scale_y = scale;
+    op.mirror_x = MIRROR_X;
+    op.mode = PPA_TRANS_MODE_BLOCKING;
+
+    jpeg_encode_cfg_t cfg = {};
+    cfg.width = VIDEO_W;
+    cfg.height = VIDEO_H;
+    cfg.src_type = JPEG_ENCODE_IN_FORMAT_RGB565;
+    cfg.sub_sample = JPEG_DOWN_SAMPLING_YUV422;
+    cfg.image_quality = 70;
+    uint32_t len = 0;
+    const int64_t t0 = esp_timer_get_time();
+    const bool scaled = ppa_do_scale_rotate_mirror(ppa, &op) == ESP_OK;
+    const int64_t t1 = esp_timer_get_time();
+    if (!scaled ||
+            jpeg_encoder_process(s_video.enc, &cfg, s_video.frame, VIDEO_W * VIDEO_H * 2, s_jpg, s_jpg_size, &len) !=
+            ESP_OK) {
+        ESP_LOGE(TAG, "video frame failed");
+        *why = RESULT_FAILED;
+        return false;
+    }
+    const int64_t t2 = esp_timer_get_time();
+    if (!phone_avi_frame(s_jpg, len)) {
+        *why = RESULT_FULL;
+        return false;
+    }
+    s_video.frames++;
+    s_video.ppa_us += t1 - t0;
+    s_video.enc_us += t2 - t1;
+    s_video.write_us += esp_timer_get_time() - t2;
+    s_video.bytes += len;
+    if (!s_video.thumbed) {
+        s_video.thumbed = true;
+        make_thumb(ppa, s_video.frame, VIDEO_W, VIDEO_H);
+    }
+    if (now - s_video.free_check_us > 2000000) {
+        s_video.free_check_us = now;
+        if (card_free() < VIDEO_MIN_FREE) {
+            *why = RESULT_FULL;
+            return false;
+        }
+    }
+    if (s_rec_ms >= VIDEO_MAX_S * 1000) {
+        *why = RESULT_SAVED;
+        return false;
+    }
+    return true;
+}
+
+void video_stop(RecResult why)
+{
+    if (s_video.frames) {
+        ESP_LOGI(TAG, "video per frame: PPA %lld ms, JPEG %lld ms, queue %lld ms, %lld KB",
+                 s_video.ppa_us / s_video.frames / 1000, s_video.enc_us / s_video.frames / 1000,
+                 s_video.write_us / s_video.frames / 1000, s_video.bytes / s_video.frames / 1024);
+    }
+    uint32_t seconds = 0;
+    if (phone_avi_close(&seconds)) {
+        strlcpy(s_shot_path, s_video.path, sizeof(s_shot_path));
+        strlcpy(s_shot_name, strrchr(s_video.path, '/') + 1, sizeof(s_shot_name));
+        phone_avi_first_frame(&s_view_off, &s_view_len);
+        ESP_LOGI(TAG, "saved %s, %u s", s_video.path, static_cast<unsigned>(seconds));
+        if (why == RESULT_NONE || why == RESULT_FAILED) {
+            why = RESULT_SAVED;
+        }
+    } else {
+        unlink(s_video.path);
+        why = RESULT_FAILED;
+    }
+    video_release();
+    s_rec_result = why;
+    s_rec = REC_OFF;
 }
 
 /* Queue every buffer again and start the stream (after a STREAMOFF they are all dequeued) */
@@ -493,6 +698,23 @@ bool camera_session()
             failed = !ok;
             continue;
         }
+        if (s_rec == REC_START) {
+            const RecResult r = video_start();
+            if (r == RESULT_NONE) {
+                s_rec = REC_ON;
+            } else {
+                s_rec_result = r;
+                s_rec = REC_OFF;
+            }
+        }
+        if (s_rec == REC_ON) {
+            RecResult why = RESULT_NONE;
+            if (!video_frame(ppa, f, frame, &why)) {
+                video_stop(why);
+            }
+        } else if (s_rec == REC_STOP) {
+            video_stop(RESULT_SAVED);
+        }
         if (render_preview(ppa, f, frame, s_preview[back])) {
             if (bsp_display_lock(50)) {
                 if (s_img && !s_stop) {
@@ -505,6 +727,11 @@ bool camera_session()
         ioctl(fd, VIDIOC_QBUF, &buf);
     }
 
+    /* the screen locks or the app goes away: the video so far is kept */
+    if (s_rec == REC_ON || s_rec == REC_STOP) {
+        video_stop(RESULT_SAVED);
+    }
+    s_rec = REC_OFF;
     if (streaming) {
         ioctl(fd, VIDIOC_STREAMOFF, &type);
     }
@@ -631,6 +858,8 @@ void fire()
     set_status(T("Đang lưu...", "Saving..."), 0x9AA5B1);
 }
 
+void paint_mode();
+
 void show_thumb()
 {
     const int side = s_thumb_side.exchange(0);
@@ -677,10 +906,34 @@ void on_timer(lv_timer_t *)
             s_shot = SHOT_REQUESTED;
         }
     }
+    const int result = s_rec_result.exchange(RESULT_NONE);
+    if (result != RESULT_NONE) {
+        led_off();
+        paint_mode();
+        if (result == RESULT_SAVED || (result == RESULT_FULL && s_view_len)) {
+            show_thumb();
+        }
+        if (result == RESULT_SAVED) {
+            lv_label_set_text_fmt(s_status, "%s %s", T("Đã lưu", "Saved"), s_shot_name);
+            lv_obj_set_style_text_color(s_status, lv_color_hex(0x22C55E), 0);
+            lv_obj_remove_flag(s_status, LV_OBJ_FLAG_HIDDEN);
+        } else if (result == RESULT_NO_CARD) {
+            set_status(T("Không có thẻ nhớ", "No microSD card"), 0xF87171);
+        } else if (result == RESULT_FULL) {
+            set_status(T("Thẻ nhớ đã đầy", "The card is full"), 0xF87171);
+        } else {
+            set_status(T("Không quay được video", "Could not record the video"), 0xF87171);
+        }
+        s_msg_until = now + 3000;
+        s_shown_state = -1;
+    } else if (s_rec == REC_ON) {
+        const uint32_t secs = s_rec_ms / 1000;
+        lv_label_set_text_fmt(s_rec_lbl, "%02u:%02u", static_cast<unsigned>(secs / 60), static_cast<unsigned>(secs % 60));
+    }
     if (s_delete_armed && static_cast<int32_t>(now - s_delete_armed) >= 0) {
         s_delete_armed = 0;
         if (s_delete_lbl) {
-            lv_label_set_text(s_delete_lbl, T("Xóa ảnh", "Delete"));
+            lv_label_set_text(s_delete_lbl, s_view_len ? T("Xóa video", "Delete video") : T("Xóa ảnh", "Delete"));
         }
     }
 
@@ -717,7 +970,17 @@ void on_timer(lv_timer_t *)
 
 void on_shutter(lv_event_t *)
 {
-    if (s_state != ST_RUNNING || s_shot != SHOT_NONE || s_fire_at) {
+    if (s_state != ST_RUNNING || s_shot != SHOT_NONE || s_fire_at || s_rec != REC_OFF) {
+        return;
+    }
+    if (s_video_mode) {
+        if (s_flash) {
+            led_white(false);       // a torch for the whole recording
+        }
+        set_status("", 0x9AA5B1);
+        lv_label_set_text(s_rec_lbl, "00:00");
+        s_rec = REC_START;
+        paint_mode();
         return;
     }
     const int secs = TIMERS_S[s_timer_index];
@@ -771,6 +1034,36 @@ void paint_bar()
     }
 }
 
+/* Photo or video mode, and recording or not */
+void paint_mode()
+{
+    const bool rec = s_rec != REC_OFF;
+    lv_obj_set_flag(s_timer_btn, LV_OBJ_FLAG_HIDDEN, s_video_mode);
+    lv_obj_set_flag(s_rec_pill, LV_OBJ_FLAG_HIDDEN, !s_video_mode);
+    lv_obj_set_flag(s_rec_dot, LV_OBJ_FLAG_HIDDEN, !rec);
+    if (!rec) {
+        lv_label_set_text(s_rec_lbl, "HD");
+    }
+    lv_obj_align(s_rec_lbl, LV_ALIGN_CENTER, rec ? 12 : 0, 0);
+    for (int i = 0; i < 2; i++) {
+        lv_obj_set_flag(s_mode_lbl[i], LV_OBJ_FLAG_HIDDEN, rec);
+        lv_obj_set_style_text_color(s_mode_lbl[i], lv_color_hex((i == 1) == s_video_mode ? ACCENT : 0xAAB2BB), 0);
+    }
+    lv_obj_set_style_bg_color(s_shutter, lv_color_hex(s_video_mode ? 0xEF4444 : 0xFFFFFF), 0);
+    lv_obj_set_flag(s_shutter, LV_OBJ_FLAG_HIDDEN, rec);
+    lv_obj_set_flag(s_stop_mark, LV_OBJ_FLAG_HIDDEN, !rec);
+}
+
+void on_mode(lv_event_t *e)
+{
+    if (s_rec != REC_OFF || s_count_end || s_fire_at || s_shot != SHOT_NONE) {
+        return;
+    }
+    s_video_mode = reinterpret_cast<intptr_t>(lv_event_get_user_data(e)) != 0;
+    phone_pref_set("cam_video", s_video_mode);
+    paint_mode();
+}
+
 void on_flash(lv_event_t *)
 {
     s_flash = !s_flash;
@@ -804,7 +1097,11 @@ void on_zoom(lv_event_t *e)
 bool load_view()
 {
     struct stat st;
-    if (!s_jpg || stat(s_shot_path, &st) != 0 || st.st_size <= 0 || static_cast<size_t>(st.st_size) > s_jpg_size) {
+    if (!s_jpg || stat(s_shot_path, &st) != 0 || st.st_size <= 0) {
+        return false;
+    }
+    const size_t length = s_view_len ? s_view_len : static_cast<size_t>(st.st_size);
+    if (length > s_jpg_size || s_view_off + length > static_cast<size_t>(st.st_size)) {
         return false;
     }
     size_t out_size = 0;
@@ -813,12 +1110,12 @@ bool load_view()
     jpeg_decoder_handle_t dec = nullptr;
     ppa_client_handle_t ppa = nullptr;
     FILE *file = fopen(s_shot_path, "rb");
-    bool ok = file && fread(in, 1, st.st_size, file) == static_cast<size_t>(st.st_size);
+    bool ok = file && fseek(file, s_view_off, SEEK_SET) == 0 && fread(in, 1, length, file) == length;
     if (file) {
         fclose(file);
     }
     jpeg_decode_picture_info_t info = {};
-    ok = ok && jpeg_decoder_get_info(in, st.st_size, &info) == ESP_OK && info.width && info.height;
+    ok = ok && jpeg_decoder_get_info(in, length, &info) == ESP_OK && info.width && info.height;
     const int w = info.width, h = info.height;
     const int buf_w = (w + 15) & ~15, buf_h = (h + 15) & ~15;
     ok = ok && pix && static_cast<size_t>(buf_w) * buf_h * 2 <= s_spare_size;
@@ -832,7 +1129,7 @@ bool load_view()
         };
         uint32_t len = 0;
         ok = pix && jpeg_new_decoder_engine(&eng, &dec) == ESP_OK &&
-             jpeg_decoder_process(dec, &cfg, in, st.st_size, pix, out_size, &len) == ESP_OK;
+             jpeg_decoder_process(dec, &cfg, in, length, pix, out_size, &len) == ESP_OK;
     }
     if (ok) {
         int steps = PREVIEW_W * 16 / w;
@@ -925,7 +1222,7 @@ lv_obj_t *pill_button(lv_obj_t *parent, int w, int h, lv_event_cb_t cb, void *da
 
 void open_viewer(lv_event_t *)
 {
-    if (s_viewer || !s_shot_path[0] || s_count_end || s_fire_at || s_shot != SHOT_NONE) {
+    if (s_viewer || !s_shot_path[0] || s_count_end || s_fire_at || s_shot != SHOT_NONE || s_rec != REC_OFF) {
         return;
     }
     /* borrow a sensor buffer from the worker (it does not take the LVGL lock while holding) */
@@ -961,7 +1258,15 @@ void open_viewer(lv_event_t *)
     lv_obj_t *del = pill_button(s_viewer, 260, 52, on_delete, nullptr);
     lv_obj_align(del, LV_ALIGN_TOP_MID, 0, VIEW_H + 4);
     s_delete_lbl = lv_label_create(del);
-    lv_label_set_text(s_delete_lbl, T("Xóa ảnh", "Delete"));
+    lv_label_set_text(s_delete_lbl, s_view_len ? T("Xóa video", "Delete video") : T("Xóa ảnh", "Delete"));
+    if (s_view_len) {
+        lv_obj_t *hint = lv_label_create(s_viewer);
+        lv_label_set_text(hint, T("Xem video trong app Video", "Play it in the Video app"));
+        lv_obj_set_style_bg_color(hint, lv_color_black(), 0);
+        lv_obj_set_style_bg_opa(hint, LV_OPA_60, 0);
+        lv_obj_set_style_pad_all(hint, 6, 0);
+        lv_obj_align(hint, LV_ALIGN_TOP_MID, 0, VIEW_H - 48);
+    }
     lv_obj_set_style_text_color(s_delete_lbl, lv_color_hex(0xF87171), 0);
     lv_obj_set_style_text_font(s_delete_lbl, phone_font_by_size(20), 0);
     lv_obj_center(s_delete_lbl);
@@ -1084,6 +1389,19 @@ void build_ui()
     lv_obj_align(s_count_lbl, LV_ALIGN_TOP_MID, 0, PREVIEW_H / 2 - 70);
     lv_obj_add_flag(s_count_lbl, LV_OBJ_FLAG_HIDDEN);
 
+    /* video: "HD", or the time while recording */
+    s_rec_pill = plain(root, 128, 40);
+    lv_obj_align(s_rec_pill, LV_ALIGN_TOP_MID, 0, 18);
+    lv_obj_set_style_radius(s_rec_pill, LV_RADIUS_CIRCLE, 0);
+    lv_obj_set_style_bg_color(s_rec_pill, lv_color_black(), 0);
+    lv_obj_set_style_bg_opa(s_rec_pill, LV_OPA_50, 0);
+    s_rec_dot = plain(s_rec_pill, 14, 14);
+    lv_obj_set_pos(s_rec_dot, 18, 13);
+    lv_obj_set_style_radius(s_rec_dot, LV_RADIUS_CIRCLE, 0);
+    lv_obj_set_style_bg_color(s_rec_dot, lv_color_hex(0xEF4444), 0);
+    lv_obj_set_style_bg_opa(s_rec_dot, LV_OPA_COVER, 0);
+    s_rec_lbl = lv_label_create(s_rec_pill);
+
     lv_obj_t *zoom_bar = plain(root, 184, 56);
     lv_obj_align(zoom_bar, LV_ALIGN_TOP_MID, 0, PREVIEW_H - 68);
     lv_obj_set_style_radius(zoom_bar, LV_RADIUS_CIRCLE, 0);
@@ -1128,7 +1446,11 @@ void build_ui()
     lv_obj_add_event_cb(s_shutter, on_shutter, LV_EVENT_CLICKED, nullptr);
 
     s_stop_mark = pill_button(ring, 34, 34, [](lv_event_t *) {
-        shot_end();
+        if (s_rec == REC_ON || s_rec == REC_START) {
+            s_rec = REC_STOP;
+        } else {
+            shot_end();
+        }
     }, nullptr);
     lv_obj_center(s_stop_mark);
     lv_obj_set_ext_click_area(s_stop_mark, 28);
@@ -1137,7 +1459,23 @@ void build_ui()
     lv_obj_set_style_bg_color(s_stop_mark, lv_color_hex(0xEF4444), 0);
     lv_obj_add_flag(s_stop_mark, LV_OBJ_FLAG_HIDDEN);
 
+    /* photo / video, right of the shutter */
+    const char *names[2] = {T("ẢNH", "PHOTO"), "VIDEO"};
+    for (int i = 0; i < 2; i++) {
+        s_mode_lbl[i] = lv_label_create(root);
+        lv_label_set_text(s_mode_lbl[i], names[i]);
+        lv_obj_set_pos(s_mode_lbl[i], i ? 400 : 326, PREVIEW_H + 40);
+        lv_obj_add_flag(s_mode_lbl[i], LV_OBJ_FLAG_CLICKABLE);
+        lv_obj_set_ext_click_area(s_mode_lbl[i], 14);
+        lv_obj_add_event_cb(s_mode_lbl[i], on_mode, LV_EVENT_CLICKED, reinterpret_cast<void *>(static_cast<intptr_t>(i)));
+    }
+    s_video_mode = phone_pref_get("cam_video", 0) != 0;
+    s_rec = REC_OFF;
+    s_rec_result = RESULT_NONE;
+    s_view_off = s_view_len = 0;
+
     paint_bar();
+    paint_mode();
 }
 
 bool alloc_preview()

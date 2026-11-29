@@ -102,8 +102,6 @@ CONFIG_ESP_HOSTED_SDIO_RX_Q_SIZE=10
 # Camera sensors on the board: SC2336 and OV2710 (auto-detected on the CSI bus)
 CONFIG_CAMERA_SC2336=y
 CONFIG_CAMERA_OV2710=y
-# SC2336 at 1080p for the photos of the Camera app (preview ~20 fps)
-CONFIG_CAMERA_SC2336_MIPI_RAW8_1920X1080_30FPS=y
 # Auto exposure, white balance and color correction for the Camera app
 CONFIG_ESP_VIDEO_ENABLE_ISP_PIPELINE_CONTROLLER=y
 
