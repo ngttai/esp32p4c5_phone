@@ -1,6 +1,7 @@
 #include "phone_power.h"
 #include "esp_log.h"
 #include "esp_system.h"
+#include "esp_timer.h"
 #include "freertos/FreeRTOS.h"
 #include "freertos/task.h"
 #include "lvgl.h"
@@ -14,6 +15,7 @@
 namespace {
 
 constexpr int BATTERY_POLL_MS = 5000;
+constexpr int BATTERY_LOG_MS = 60000;        // battery line in the log while nothing changes
 
 constexpr uint32_t COLOR_DIM = 0x000000;
 constexpr uint32_t COLOR_CARD = 0x1C252E;
@@ -337,6 +339,29 @@ void check_low_battery(const bsp_battery_info_t &b)
     }
 }
 
+/* Battery state in the log (and on the memory card when on): when it changes (charging, USB, battery in or
+ * out), else once a minute, so a log file shows how fast the battery drained */
+void log_battery(const bsp_battery_info_t &b)
+{
+    static int last_state = -1;
+    static bool last_usb;
+    static int64_t last_us;
+    const int64_t now = esp_timer_get_time();
+    if (b.state == last_state && b.vbus_present == last_usb && now - last_us < BATTERY_LOG_MS * 1000LL) {
+        return;
+    }
+    last_state = b.state;
+    last_usb = b.vbus_present;
+    last_us = now;
+    if (b.state == BSP_BATTERY_ABSENT) {
+        ESP_LOGI(TAG, "no battery, USB %u mV", b.vbus_mv);
+        return;
+    }
+    const char *what = b.state == BSP_BATTERY_CHARGING ? "charging" :
+                       b.state == BSP_BATTERY_FULL ? "full" : "discharging";
+    ESP_LOGI(TAG, "battery %d%% %u mV, %s, USB %u mV", b.percent, b.voltage_mv, what, b.vbus_mv);
+}
+
 void poll_task(void *)
 {
     for (;;) {
@@ -346,6 +371,7 @@ void poll_task(void *)
             s_battery = info;
             s_battery_valid = true;
             portEXIT_CRITICAL(&s_lock);
+            log_battery(info);
             check_low_battery(info);
         }
         /* Woken early by USB and charger events */
