@@ -26,6 +26,15 @@ void phone_audio_speaker_give(void);
  * Without a callback (video, assistant), the holder keeps the speaker and take() returns NULL at once.
  */
 typedef void (*phone_audio_yield_cb_t)(void);
+
+/**
+ * Enough internal DMA RAM for the I2S driver to allocate the microphone buffers (2 x 32-bit frame) again?
+ * Opening a codec with a frame of another size frees and allocates those buffers; when that fails,
+ * esp_codec_dev still enables the half configured channel and the board panics in i2s_tx_channel_start
+ * (overnight run of 2026-11-30, video recording). Call before esp_codec_dev_open() of the microphones;
+ * false: do without them.
+ */
+bool phone_audio_mic_room(void);
 void *phone_audio_speaker_take_yielding(phone_audio_yield_cb_t yield_cb);
 
 #ifdef __cplusplus

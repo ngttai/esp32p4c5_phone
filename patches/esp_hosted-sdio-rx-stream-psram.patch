@@ -1,0 +1,32 @@
+esp_hosted 2.12.13, SDIO streaming mode: the receive stream buffer in PSRAM instead of internal DMA RAM.
+Without it a burst larger than the largest free internal block hung Wi-Fi until a restart (overnight run of
+2026-11-30: "RX buffer alloc failed (len=13-28 KB)"). Applied at configure time by CMakeLists.txt.
+
+--- a/host/drivers/transport/sdio/sdio_drv.c
++++ b/host/drivers/transport/sdio/sdio_drv.c
+@@ -75,6 +75,7 @@
+ /** Includes **/
+ #include "string.h"
+ #include "sdio_drv.h"
++#include "esp_heap_caps.h"
+ #include "sdio_reg.h"
+ #include "serial_drv.h"
+ #include "stats.h"
+@@ -976,7 +977,16 @@
+ 		 * slave resends / the RPC retries). This mirrors the mempool OOM
+ 		 * handling in sdio_push_data_to_queue() and replaces a hard assert that
+ 		 * crashed the host on transient memory pressure. */
+-		uint8_t *newbuf = (uint8_t *)g_h.funcs->_h_malloc_align(len, HOSTED_MEM_ALIGNMENT_64);
++		/* Local patch: the stream buffer goes to PSRAM. It grows to the largest burst (up to about 32 KB per
++		 * buffer, two buffers) and was internal DMA RAM: once that RAM was in pieces the larger buffer could
++		 * not be had, every later read was dropped and Wi-Fi stayed dead until a restart. Block-only reads
++		 * keep the length a multiple of ESP_BLOCK_SIZE, and a 128-byte aligned start satisfies the SDMMC
++		 * host for PSRAM (cache line). Internal RAM stays the fallback. */
++		uint8_t *newbuf = (uint8_t *)heap_caps_aligned_alloc(128, (len + 127) & ~127U,
++				MALLOC_CAP_SPIRAM | MALLOC_CAP_DMA | MALLOC_CAP_8BIT);
++		if (!newbuf) {
++			newbuf = (uint8_t *)g_h.funcs->_h_malloc_align(len, HOSTED_MEM_ALIGNMENT_64);
++		}
+ 		if (!newbuf) {
+ 			ESP_LOGW(TAG, "RX buffer alloc failed (len=%lu); dropping read", (unsigned long)len);
+ 			return NULL;

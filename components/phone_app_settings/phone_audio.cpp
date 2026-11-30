@@ -63,6 +63,23 @@ void beep_task(void *)
 
 } // namespace
 
+extern "C" bool phone_audio_mic_room(void)
+{
+    /* one direction: DESC_NUM buffers of FRAME_NUM frames of 8 bytes, a descriptor each, and some margin */
+    constexpr size_t BUF = CONFIG_BSP_I2S_DMA_FRAME_NUM * 8;
+    constexpr size_t NEED = CONFIG_BSP_I2S_DMA_DESC_NUM * (BUF + 64) + 4096;
+    constexpr uint32_t DMA = MALLOC_CAP_INTERNAL | MALLOC_CAP_DMA | MALLOC_CAP_8BIT;
+    const size_t free_bytes = heap_caps_get_free_size(DMA);
+    const size_t largest = heap_caps_get_largest_free_block(DMA);
+    if (free_bytes >= NEED && largest >= BUF + 64) {
+        return true;
+    }
+    ESP_LOGW(TAG, "no room for the microphone buffers: DMA RAM free %u, largest %u, need %u / %u",
+             static_cast<unsigned>(free_bytes), static_cast<unsigned>(largest), static_cast<unsigned>(NEED),
+             static_cast<unsigned>(BUF + 64));
+    return false;
+}
+
 extern "C" void phone_audio_set_volume(int percent)
 {
     s_volume = percent < 0 ? 0 : (percent > 100 ? 100 : percent);

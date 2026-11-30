@@ -254,7 +254,8 @@ void rec_task(void *)
     fs.sample_rate = rate;
     fs.channel = BSP_MIC_CHANNELS;          /* frames of BSP_MIC_FRAME_SLOTS int16: MIC1, MIC2 and the reference */
     fs.bits_per_sample = BSP_MIC_BITS;
-    const bool mic_open = mic && esp_codec_dev_open(mic, &fs) == ESP_CODEC_DEV_OK;
+    /* without the room for its DMA buffers, opening panics the board */
+    const bool mic_open = mic && phone_audio_mic_room() && esp_codec_dev_open(mic, &fs) == ESP_CODEC_DEV_OK;
     auto *buf = static_cast<uint8_t *>(heap_caps_malloc(WRITE_SIZE, MALLOC_CAP_SPIRAM));
     auto *frames = static_cast<int16_t *>(heap_caps_malloc(chunk * BSP_MIC_FRAME_SLOTS * sizeof(int16_t), MALLOC_CAP_SPIRAM));
     FILE *f = nullptr;
