@@ -6,6 +6,8 @@
  *   buffers shown by an LVGL image. A player task walks the "movi" list of the AVI file in order:
  *   video chunks are shown at the frame rate of the file (late frames are dropped), audio chunks go
  *   to the speaker codec.
+ * - .mjpeg / .mjpg: JPEG pictures one after the other (no container, no sound) through the same
+ *   decoder and PPA. The file has no frame rate: a button of the player sets it (5 to 30 fps, kept).
  * - .mp4 with H.264 constrained baseline and AAC sound: the ESP32-P4 has no H.264 decoder, so the
  *   software one of esp_h264 runs on core 1 (about 20 ms a frame at 640x360, 30 ms at 800x480).
  *   esp_extractor reads the frames; the I420 pictures are repacked for the PPA (YUV420 to RGB565,
@@ -87,6 +89,11 @@ constexpr int HEADER_H = 60;
 constexpr uint32_t OVERLAY_MS = 3000;       // the controls hide after this long
 constexpr int STEP_GAP = 120;               // from the play button to the previous / next buttons
 constexpr uint32_t RESTART_US = 3000000;    // previous after this much of a video: back to its start
+/* raw MJPEG: the frame rate button steps through these; the last one chosen is kept */
+constexpr int FPS_STEPS[] = {5, 10, 15, 20, 25, 30};
+constexpr int FPS_DEFAULT = 20;
+const char *const FPS_PREF = "mjpeg_fps";
+constexpr int FPS_BTN = 64;                 // size of its round button
 /* Landscape videos are turned to fill the portrait screen (counter-clockwise) */
 constexpr ppa_srm_rotation_angle_t LANDSCAPE_ROTATION = PPA_SRM_ROTATION_ANGLE_90;
 constexpr int LANDSCAPE_TURN = 2700;        // the same turn for the labels (LVGL: 0.1 degree, clockwise)
@@ -107,6 +114,7 @@ struct Avi {
     int video_stream, audio_stream;     // stream numbers, -1 when absent
     uint16_t audio_format, audio_channels, audio_bits;
     uint32_t audio_rate;
+    bool raw;       // .mjpeg: JPEG pictures one after the other, no container (no sound, no frame rate)
 };
 
 uint32_t le32(const uint8_t *p)
@@ -187,6 +195,159 @@ bool avi_open(const char *path, Avi &avi)
     return avi.video_stream >= 0 && avi.movi_end > avi.movi_start;
 }
 
+/* ---- raw MJPEG (.mjpeg, .mjpg) ----
+ * JPEG pictures written one after the other, as webcams and some boards record them: no index, no
+ * sound, no frame rate (the user picks one). The whole file stands for the "movi" list. */
+
+bool is_raw_mjpeg(const char *path)
+{
+    const char *dot = strrchr(path, '.');
+    return dot && (strcasecmp(dot, ".mjpeg") == 0 || strcasecmp(dot, ".mjpg") == 0);
+}
+
+bool mjpeg_open(const char *path, uint32_t usec_per_frame, Avi &avi)
+{
+    avi = {};
+    avi.raw = true;
+    avi.video_stream = 0;
+    avi.audio_stream = -1;
+    avi.usec_per_frame = usec_per_frame;
+    avi.file = fopen(path, "rb");
+    if (!avi.file) {
+        return false;
+    }
+    setvbuf(avi.file, nullptr, _IOFBF, 32 * 1024);
+    fseek(avi.file, 0, SEEK_END);
+    avi.movi_end = ftell(avi.file);
+    fseek(avi.file, 0, SEEK_SET);
+    return avi.movi_end > 4;
+}
+
+/* Moves the file to the next start of a picture (FF D8 FF) at or after its position */
+bool mjpeg_sync(Avi &avi)
+{
+    uint8_t buf[512];
+    long base = ftell(avi.file);
+    while (base + 3 <= avi.movi_end) {
+        fseek(avi.file, base, SEEK_SET);
+        const size_t n = fread(buf, 1, sizeof(buf), avi.file);
+        if (n < 3) {
+            break;
+        }
+        for (size_t i = 0; i + 3 <= n; i++) {
+            if (buf[i] == 0xFF && buf[i + 1] == 0xD8 && buf[i + 2] == 0xFF) {
+                fseek(avi.file, base + static_cast<long>(i), SEEK_SET);
+                return true;
+            }
+        }
+        base += static_cast<long>(n) - 2;
+    }
+    return false;
+}
+
+/* Reads the next picture into in (decoder memory, grown as needed) and leaves the file just after it.
+ * The marker segments are walked by their lengths, so a picture inside one (an EXIF thumbnail) does not
+ * end the frame early; the coded data after SOS ends at the first marker that is not a stuffed FF 00 or
+ * a restart. A broken picture is skipped: the search goes on from the next start. False at the end. */
+bool mjpeg_read(Avi &avi, uint8_t *&in, size_t &in_size, uint32_t &size)
+{
+    constexpr size_t BLOCK = 16 * 1024;
+    const jpeg_decode_memory_alloc_cfg_t cfg = {.buffer_direction = JPEG_DEC_ALLOC_INPUT_BUFFER};
+    for (int tries = 0; tries < 16; tries++) {
+        if (!mjpeg_sync(avi)) {
+            return false;
+        }
+        const long start = ftell(avi.file);
+        size_t len = 0;
+        bool eof = false;
+        /* at least n bytes of the picture in the buffer */
+        auto need = [&](size_t n) {
+            while (len < n) {
+                if (len + BLOCK > in_size) {
+                    if (len + BLOCK > FRAME_MAX + BLOCK) {
+                        return false;
+                    }
+                    size_t got = 0;
+                    auto *b = static_cast<uint8_t *>(jpeg_alloc_decoder_mem(std::max(in_size * 2, len + BLOCK), &cfg, &got));
+                    if (!b) {
+                        return false;
+                    }
+                    if (len) {
+                        memcpy(b, in, len);
+                    }
+                    free(in);
+                    in = b;
+                    in_size = got;
+                }
+                const size_t r = fread(in + len, 1, BLOCK, avi.file);
+                if (r == 0) {
+                    eof = true;
+                    return false;
+                }
+                len += r;
+            }
+            return true;
+        };
+        size_t i = 2;           // after SOI
+        bool whole = false;
+        while (need(i + 2) && in[i] == 0xFF) {
+            const uint8_t m = in[i + 1];
+            if (m == 0xFF) {                            // fill byte
+                i++;
+                continue;
+            }
+            if (m == 0xD9) {                            // EOI
+                i += 2;
+                whole = true;
+                break;
+            }
+            if (m == 0x01 || (m >= 0xD0 && m <= 0xD7)) {    // markers without a length
+                i += 2;
+                continue;
+            }
+            if (!need(i + 4)) {
+                break;
+            }
+            i += 2 + (static_cast<size_t>(in[i + 2]) << 8 | in[i + 3]);
+            if (m != 0xDA) {
+                continue;
+            }
+            /* coded data up to the next real marker */
+            bool marker = false;
+            while (need(i + 2)) {
+                auto *p = static_cast<uint8_t *>(memchr(in + i, 0xFF, len - i - 1));
+                if (!p) {
+                    i = len - 1;
+                    continue;
+                }
+                i = static_cast<size_t>(p - in);
+                const uint8_t b = in[i + 1];
+                if (b == 0x00 || (b >= 0xD0 && b <= 0xD7)) {
+                    i += 2;
+                } else if (b == 0xFF) {
+                    i++;
+                } else {
+                    marker = true;
+                    break;
+                }
+            }
+            if (!marker) {
+                break;
+            }
+        }
+        if (whole) {
+            size = static_cast<uint32_t>(i);
+            fseek(avi.file, start + static_cast<long>(i), SEEK_SET);
+            return true;
+        }
+        if (eof) {
+            return false;
+        }
+        fseek(avi.file, start + 2, SEEK_SET);       // broken: look for the next picture
+    }
+    return false;
+}
+
 /* ---- player ---- */
 
 enum State { ST_IDLE, ST_PLAYING, ST_ENDED, ST_ERROR };
@@ -202,6 +363,7 @@ lv_obj_t *s_bar;
 lv_obj_t *s_play_label;
 lv_obj_t *s_prev_btn, *s_next_btn;     // the videos before and after it in the list
 lv_obj_t *s_prev_label, *s_next_label;
+lv_obj_t *s_fps_btn, *s_fps_label;      // frame rate of a raw MJPEG file (it has none of its own)
 int s_index = -1;           // of the open video in s_files
 lv_obj_t *s_message;
 int s_area_w, s_area_h;     // room for the picture
@@ -314,7 +476,11 @@ void player_task(void *)
         .conv_std = JPEG_YUV_RGB_CONV_STD_BT601,
     };
 
-    if (!avi_open(s_path.c_str(), avi) || jpeg_new_decoder_engine(&eng_cfg, &dec) != ESP_OK ||
+    uint64_t raw_bytes = 0;         // raw MJPEG: bytes and number of the pictures read, for the length
+    uint32_t raw_frames = 0;
+
+    if (!(is_raw_mjpeg(s_path.c_str()) ? mjpeg_open(s_path.c_str(), s_usec_per_frame, avi) : avi_open(s_path.c_str(), avi)) ||
+            jpeg_new_decoder_engine(&eng_cfg, &dec) != ESP_OK ||
             ppa_register_client(&ppa_cfg, &ppa) != ESP_OK) {
         ESP_LOGE(TAG, "cannot open %s", s_path.c_str());
         goto done;
@@ -343,16 +509,24 @@ void player_task(void *)
     start_us = esp_timer_get_time();
     fseek(avi.file, avi.movi_start, SEEK_SET);
     while (!s_stop) {
+        if (avi.raw) {
+            /* the frame rate chosen on the screen: the clock moves so that the picture shown stays */
+            const uint32_t upf = s_usec_per_frame;
+            if (upf != avi.usec_per_frame) {
+                start_us = esp_timer_get_time() - static_cast<int64_t>(frame) * upf;
+                avi.usec_per_frame = upf;
+            }
+        }
         const int seek = s_seek.exchange(-1);
         if (seek >= 0) {
             /* jump by position in the movi list, then to the next video chunk; the sound follows
              * the chunks after it. MJPEG frames all stand alone, so any of them can start. */
             const long target = avi.movi_start + static_cast<long>(static_cast<int64_t>(avi.movi_end - avi.movi_start) * seek / 1000);
             fseek(avi.file, target, SEEK_SET);
-            if (seek == 0 || !find_video_chunk(avi)) {
+            if (seek == 0 || !(avi.raw ? mjpeg_sync(avi) : find_video_chunk(avi))) {
                 fseek(avi.file, seek == 0 ? avi.movi_start : avi.movi_end, SEEK_SET);
             }
-            frame = static_cast<uint32_t>(static_cast<uint64_t>(avi.total_frames) * seek / 1000);
+            frame = static_cast<uint32_t>(static_cast<uint64_t>(avi.raw ? s_total.load() : avi.total_frames) * seek / 1000);
             s_frame = frame;
             start_us = esp_timer_get_time() - static_cast<int64_t>(frame) * avi.usec_per_frame;
             step_one = s_paused;
@@ -364,37 +538,55 @@ void player_task(void *)
             start_us += esp_timer_get_time() - t0;
             continue;
         }
-        uint8_t c[8];
-        if (ftell(avi.file) + 8 > avi.movi_end || fread(c, 1, 8, avi.file) != 8) {
-            break;
+        uint32_t size = 0;
+        long next = 0;
+        bool is_video = false, is_audio = false;
+        if (avi.raw) {
+            /* the whole picture is read to find its end, even one that is dropped */
+            if (!mjpeg_read(avi, in, in_size, size)) {
+                break;
+            }
+            next = ftell(avi.file);
+            is_video = true;
+            raw_bytes += size;
+            raw_frames++;
+            s_total = static_cast<uint32_t>(static_cast<uint64_t>(avi.movi_end) * raw_frames / raw_bytes);
+        } else {
+            uint8_t c[8];
+            if (ftell(avi.file) + 8 > avi.movi_end || fread(c, 1, 8, avi.file) != 8) {
+                break;
+            }
+            if (memcmp(c, "LIST", 4) == 0) {
+                fseek(avi.file, 4, SEEK_CUR);       /* "rec " group: its chunks follow */
+                continue;
+            }
+            size = le32(c + 4);
+            next = ftell(avi.file) + static_cast<long>((size + 1) & ~1u);
+            const int stream = (c[0] - '0') * 10 + (c[1] - '0');
+            is_video = stream == avi.video_stream && c[2] == 'd' && (c[3] == 'c' || c[3] == 'b');
+            is_audio = stream == avi.audio_stream && c[2] == 'w' && c[3] == 'b';
         }
-        if (memcmp(c, "LIST", 4) == 0) {
-            fseek(avi.file, 4, SEEK_CUR);       /* "rec " group: its chunks follow */
-            continue;
-        }
-        const uint32_t size = le32(c + 4);
-        const long next = ftell(avi.file) + static_cast<long>((size + 1) & ~1u);
-        const int stream = (c[0] - '0') * 10 + (c[1] - '0');
-        const bool is_video = stream == avi.video_stream && c[2] == 'd' && (c[3] == 'c' || c[3] == 'b');
-        const bool is_audio = stream == avi.audio_stream && c[2] == 'w' && c[3] == 'b';
 
         if (is_video) {
             const int64_t due = start_us + static_cast<int64_t>(frame) * avi.usec_per_frame;
             const int64_t now = esp_timer_get_time();
             frame++;
-            s_frame = frame;
+            /* raw MJPEG: the length is only guessed from the pictures read so far, so the place shown
+             * follows the place in the file (the slider stays true while the guess moves) */
+            s_frame = avi.raw ? static_cast<uint32_t>(static_cast<uint64_t>(s_total) * next / avi.movi_end) : frame;
             /* more than two frames late, or under the quick settings panel (a new picture would redraw the
              * whole panel): drop this one */
             const bool drop = now - due > 2 * static_cast<int64_t>(avi.usec_per_frame) || phone_quick_visible();
             if (size > 0 && size <= FRAME_MAX && !drop) {
-                if (size > in_size) {
+                if (size > in_size && !avi.raw) {
                     free(in);
                     in = static_cast<uint8_t *>(jpeg_alloc_decoder_mem(size + size / 2, &in_cfg, &in_size));
                     if (!in) {
                         in_size = 0;
                     }
                 }
-                if (in && fread(in, 1, size, avi.file) == size) {
+                /* raw MJPEG: the picture is in already */
+                if (in && (avi.raw || fread(in, 1, size, avi.file) == size)) {
                     if (!rgb) {
                         jpeg_decode_picture_info_t info = {};
                         if (jpeg_decoder_get_info(in, size, &info) == ESP_OK && info.width > 0 && info.height > 0 &&
@@ -1114,9 +1306,17 @@ void layout_controls(bool turned)
     turn_label(s_play_label, turned);
     turn_label(s_prev_label, turned);
     turn_label(s_next_label, turned);
+    turn_label(s_fps_label, turned);
     /* the right of a turned picture is the top of the screen */
     lv_obj_align(s_prev_btn, LV_ALIGN_CENTER, turned ? 0 : -STEP_GAP, turned ? STEP_GAP : 0);
     lv_obj_align(s_next_btn, LV_ALIGN_CENTER, turned ? 0 : STEP_GAP, turned ? -STEP_GAP : 0);
+    /* frame rate: bottom right of the picture, above the progress slider */
+    constexpr int fps_half = FPS_BTN / 2;
+    if (turned) {
+        lv_obj_align(s_fps_btn, LV_ALIGN_CENTER, half_w - 64 - fps_half, -(s_area_h / 2 - 20 - fps_half));
+    } else {
+        lv_obj_align(s_fps_btn, LV_ALIGN_BOTTOM_RIGHT, -20, -64);
+    }
     if (turned) {
         lv_obj_set_style_max_width(s_title, s_area_h - 32, 0);
         lv_obj_align(s_title, LV_ALIGN_CENTER, -half_w + 12 + title_h / 2, 0);
@@ -1208,6 +1408,13 @@ void open_video(int index)
     s_state = ST_IDLE;
     const char *dot = strrchr(s_path.c_str(), '.');
     const bool mp4 = dot && strcasecmp(dot, ".mp4") == 0;
+    const bool raw = is_raw_mjpeg(s_path.c_str());
+    if (raw) {
+        const int fps = std::clamp(phone_pref_get(FPS_PREF, FPS_DEFAULT), 1, 60);
+        s_usec_per_frame = 1000000 / fps;
+        lv_label_set_text_fmt(s_fps_label, "%d\nfps", fps);
+    }
+    lv_obj_set_flag(s_fps_btn, LV_OBJ_FLAG_HIDDEN, !raw);
     /* MP4: the H.264 decoder takes most of core 1; LVGL runs on core 0 */
     if ((mp4 ? xTaskCreatePinnedToCore(mp4_player_task, "phone_mp4", 8192, nullptr, 4, &s_task, 1)
              : xTaskCreate(player_task, "phone_video", 8192, nullptr, 4, &s_task)) != pdPASS) {
@@ -1248,6 +1455,24 @@ void on_step(lv_event_t *e)
     stop_player();
     lv_image_set_src(s_img, nullptr);
     open_video(index);
+}
+
+/* Raw MJPEG: the next frame rate of FPS_STEPS (after the last one, the first); the player follows at
+ * its next picture and the choice is kept for the next file */
+void on_fps(lv_event_t *)
+{
+    const int now = static_cast<int>((1000000 + s_usec_per_frame / 2) / s_usec_per_frame);
+    int fps = FPS_STEPS[0];
+    for (int f : FPS_STEPS) {
+        if (f > now) {
+            fps = f;
+            break;
+        }
+    }
+    s_usec_per_frame = 1000000 / fps;
+    phone_pref_set(FPS_PREF, fps);
+    lv_label_set_text_fmt(s_fps_label, "%d\nfps", fps);
+    show_overlay();
 }
 
 /* Progress slider: jumps when it is let go */
@@ -1323,8 +1548,8 @@ void on_timer(lv_timer_t *)
         s_shown_paused = paused;
         lv_label_set_text(s_play_label, state == ST_PLAYING && !paused ? LV_SYMBOL_PAUSE : LV_SYMBOL_PLAY);
         if (state == ST_ERROR) {
-            lv_label_set_text(s_message, T("Không phát được video này.\nCần .avi MJPEG hoặc\n.mp4 H.264 baseline.",
-                                           "Cannot play this video.\nIt must be an MJPEG .avi or a\nbaseline H.264 .mp4 file."));
+            lv_label_set_text(s_message, T("Không phát được video này.\nCần .avi / .mjpeg MJPEG hoặc\n.mp4 H.264 baseline.",
+                                           "Cannot play this video.\nIt must be an MJPEG .avi / .mjpeg\nor a baseline H.264 .mp4 file."));
             show_overlay();
         } else if (state == ST_ENDED) {
             /* the next video of the list plays on; after the last one the list comes back */
@@ -1377,7 +1602,7 @@ void add_dir(std::vector<std::string> &out, const std::string &dir, int depth)
             if (depth > 0) {
                 subdirs.push_back(path);
             }
-        } else if (dot && (strcasecmp(dot, ".avi") == 0 || strcasecmp(dot, ".mp4") == 0)) {
+        } else if (dot && (strcasecmp(dot, ".avi") == 0 || strcasecmp(dot, ".mp4") == 0 || is_raw_mjpeg(e->d_name))) {
             out.push_back(path);
         }
     }
@@ -1609,6 +1834,23 @@ void build_ui()
     };
     s_prev_btn = step_button(s_overlay, LV_SYMBOL_PREV, -1, &s_prev_label);
     s_next_btn = step_button(s_overlay, LV_SYMBOL_NEXT, 1, &s_next_label);
+
+    s_fps_btn = lv_button_create(s_overlay);
+    lv_obj_remove_style_all(s_fps_btn);
+    lv_obj_set_size(s_fps_btn, FPS_BTN, FPS_BTN);
+    lv_obj_set_style_radius(s_fps_btn, LV_RADIUS_CIRCLE, 0);
+    lv_obj_set_style_bg_opa(s_fps_btn, LV_OPA_60, 0);
+    lv_obj_set_style_bg_color(s_fps_btn, lv_color_black(), 0);
+    lv_obj_set_style_bg_opa(s_fps_btn, LV_OPA_80, LV_STATE_PRESSED);
+    lv_obj_set_ext_click_area(s_fps_btn, 10);
+    lv_obj_add_flag(s_fps_btn, LV_OBJ_FLAG_HIDDEN);
+    lv_obj_add_event_cb(s_fps_btn, on_fps, LV_EVENT_CLICKED, nullptr);
+    s_fps_label = lv_label_create(s_fps_btn);
+    lv_obj_set_style_text_font(s_fps_label, phone_font_by_size(16), 0);
+    lv_obj_set_style_text_align(s_fps_label, LV_TEXT_ALIGN_CENTER, 0);
+    lv_obj_set_style_text_line_space(s_fps_label, -2, 0);
+    lv_label_set_text(s_fps_label, "20\nfps");
+    lv_obj_center(s_fps_label);
 
     s_time = lv_label_create(s_overlay);
     lv_obj_set_style_text_font(s_time, phone_font_by_size(16), 0);
