@@ -274,8 +274,11 @@ void on_pass_click(lv_event_t *e)
 
 void secrets_hide();
 
+void ensure_page(int page);
+
 void show_page(int page)
 {
+    ensure_page(page);
     for (int i = 0; i < PAGE_COUNT; i++) {
         if (s_pages[i]) {
             if (i == page) {
@@ -921,6 +924,7 @@ void on_pick_ap(lv_event_t *e)
         wifi_connect(s_sel_ssid, "");
         return;
     }
+    ensure_page(PAGE_PASS);
     lv_label_set_text(s_pass_title, s_sel_ssid);
     lv_textarea_set_text(s_pass_ta, "");
     set_pass_visible(false);
@@ -1872,6 +1876,7 @@ lv_obj_t *build_slider_card(lv_obj_t *root, const char *title, const char *capti
 
 constexpr int TZ_MAX = 24;
 lv_obj_t *s_root;
+lv_obj_t *s_guard;          // touch guard over the navigation strip, kept in front of the pages
 lv_obj_t *s_lang_check[2];
 lv_obj_t *s_tz_check[TZ_MAX];
 
@@ -1924,9 +1929,145 @@ void on_tz_pick(lv_event_t *e)
     tz_update_checks();
 }
 
+/* Pages that are seldom opened are built the first time they are shown: they took ~190 ms of the
+ * ~240 ms that opening Settings spent building widgets (perf 2026-12-01) */
+bool is_lazy(int page)
+{
+    return page == PAGE_PASS || page == PAGE_TZ || page == PAGE_SPEED || page == PAGE_CELL || page == PAGE_CELLULAR ||
+           page == PAGE_MEM || page == PAGE_ABOUT;
+}
+
+void ensure_page(int page)
+{
+    if (!s_root || !is_lazy(page) || s_pages[page]) {
+        return;
+    }
+    lv_obj_t *root = s_root;
+    switch (page) {
+    case PAGE_PASS: {
+        lv_obj_t *pass = make_page(root, T("Mật khẩu", "Password"), PAGE_PASS);
+        s_pass_title = make_text(pass, "", COLOR_SUB);
+        lv_obj_t *pass_row = lv_obj_create(pass);
+        lv_obj_remove_style_all(pass_row);
+        lv_obj_set_width(pass_row, LV_PCT(100));
+        lv_obj_set_height(pass_row, LV_SIZE_CONTENT);
+        lv_obj_set_flex_flow(pass_row, LV_FLEX_FLOW_ROW);
+        lv_obj_set_flex_align(pass_row, LV_FLEX_ALIGN_START, LV_FLEX_ALIGN_CENTER, LV_FLEX_ALIGN_CENTER);
+        lv_obj_set_style_pad_column(pass_row, 12, 0);
+        lv_obj_remove_flag(pass_row, LV_OBJ_FLAG_SCROLLABLE);
+        s_pass_ta = lv_textarea_create(pass_row);
+        lv_obj_set_flex_grow(s_pass_ta, 1);
+        lv_obj_t *eye = lv_obj_create(pass_row);
+        lv_obj_remove_style_all(eye);
+        lv_obj_set_size(eye, 64, 56);
+        lv_obj_add_flag(eye, LV_OBJ_FLAG_CLICKABLE);
+        lv_obj_set_style_radius(eye, 28, 0);
+        lv_obj_set_style_bg_opa(eye, LV_OPA_COVER, LV_STATE_PRESSED);
+        lv_obj_set_style_bg_color(eye, lv_color_hex(COLOR_ROW), LV_STATE_PRESSED);
+        lv_obj_add_event_cb(eye, on_eye_toggle, LV_EVENT_CLICKED, nullptr);
+        s_eye_lbl = lv_label_create(eye);
+        lv_obj_set_style_text_color(s_eye_lbl, lv_color_hex(COLOR_TEXT), 0);
+        lv_label_set_text(s_eye_lbl, LV_SYMBOL_EYE_OPEN);
+        lv_obj_center(s_eye_lbl);
+        lv_textarea_set_one_line(s_pass_ta, true);
+        lv_textarea_set_password_mode(s_pass_ta, true);
+        lv_textarea_set_placeholder_text(s_pass_ta, T("Nhập mật khẩu", "Enter password"));
+        lv_obj_t *kb = phone_keyboard_create(root, s_pass_ta);
+        lv_obj_set_size(kb, LV_PCT(100), 300);
+        lv_obj_align(kb, LV_ALIGN_BOTTOM_MID, 0, -NAV_STRIP_H);    /* above the touch guard */
+        lv_obj_add_event_cb(kb, on_pass_ready, LV_EVENT_READY, nullptr);
+        lv_obj_add_event_cb(kb, on_kb_cancel, LV_EVENT_CANCEL, nullptr);
+        lv_obj_add_event_cb(s_pass_ta, on_pass_click, LV_EVENT_CLICKED, nullptr);
+        lv_obj_add_flag(kb, LV_OBJ_FLAG_HIDDEN);
+        s_kb = kb;
+        break;
+    }
+    case PAGE_TZ: {
+        lv_obj_t *tz = make_page(root, T("Múi giờ", "Time zone"), PAGE_TZ);
+        for (int i = 0; i < phone_tz_count() && i < TZ_MAX; i++) {
+            lv_obj_t *row = make_row(tz, phone_tz_label(i), "", on_tz_pick, reinterpret_cast<void *>(static_cast<intptr_t>(i)));
+            s_tz_check[i] = lv_obj_get_child(row, 1);
+        }
+        tz_update_checks();
+        break;
+    }
+    case PAGE_SPEED:
+        build_speed_page(root);
+        break;
+    case PAGE_CELL:
+        build_cell_page(root);
+        break;
+    case PAGE_CELLULAR:
+        build_cellular_page(root);
+        break;
+    case PAGE_MEM:
+        build_mem_page(root);
+        break;
+    case PAGE_ABOUT: {
+        lv_obj_t *about = make_page(root, T("Giới thiệu", "About"), PAGE_ABOUT);
+        make_text(about, "KSDIY ESP32-P4C5", COLOR_TEXT);
+        make_text(about, "ESP32-P4 + ESP32-C5 · 480×800", COLOR_SUB);
+        lv_obj_t *dev = make_group(about, T("Thiết bị", "Device"));
+        const char *keys[5] = {"Chip", "RAM", "PSRAM", "Flash", "MAC"};
+        for (int i = 0; i < 5; i++) {
+            s_about_vals[i] = kv_row(dev, keys[i]);
+        }
+        secret_attach(SEC_MAC, s_about_vals[4]);
+        group_end(dev);
+
+        lv_obj_t *sw = make_group(about, T("Phần mềm", "Software"));
+        const esp_app_desc_t *app = esp_app_get_description();
+        char ver[40];
+        sw_row(sw, T("Phiên bản", "Version"), app->version);
+        snprintf(ver, sizeof(ver), "%s %.5s", app->date, app->time);
+        sw_row(sw, T("Ngày build", "Built"), ver);
+        sw_row(sw, "ESP-IDF", esp_get_idf_version());
+        s_c5_ver_val = kv_row(sw, T("Firmware Wi-Fi (C5)", "Wi-Fi firmware (C5)"));
+        snprintf(ver, sizeof(ver), "%d.%d.%d", ESP_HOSTED_VERSION_MAJOR_1, ESP_HOSTED_VERSION_MINOR_1, ESP_HOSTED_VERSION_PATCH_1);
+        sw_row(sw, "ESP-Hosted", ver);
+        snprintf(ver, sizeof(ver), "%d.%d.%d", LVGL_VERSION_MAJOR, LVGL_VERSION_MINOR, LVGL_VERSION_PATCH);
+        sw_row(sw, "LVGL", ver);
+        snprintf(ver, sizeof(ver), "%d.%d.%d", BROOKESIA_CORE_VER_MAJOR, BROOKESIA_CORE_VER_MINOR, BROOKESIA_CORE_VER_PATCH);
+        sw_row(sw, "Brookesia", ver);
+        group_end(sw);
+
+        /* Checked once when the app opens: an I2C address probe per chip */
+        lv_obj_t *hw = make_group(about, T("Phần cứng", "Hardware"));
+        hw_row(hw, T("Màn hình", "Display"), "ST7102 480×800", 0);
+        hw_row(hw, T("Cảm ứng", "Touch"), "ST7123", 0x55);
+        hw_row(hw, "PMIC", "AXP2101", 0x34);
+        hw_row(hw, T("Loa (codec)", "Speaker codec"), "ES8311", 0x18);
+        hw_row(hw, T("Mic (codec)", "Mic codec"), "ES7210", 0x40);
+        hw_row(hw, "IMU", "LSM6DS3TR-C", 0x6A);
+        hw_row(hw, "Camera", "SC2336 (CSI)", 0);
+        s_sd_val = kv_row(hw, T("Thẻ nhớ", "microSD"));
+        group_end(hw);
+        lv_obj_t *batt = make_group(about, T("Pin và nguồn", "Battery and power"));
+        const char *bkeys[6] = {T("Trạng thái", "Status"), T("Mức pin", "Level"), "USB", T("Điện áp hệ thống", "System voltage"),
+                                T("Bộ sạc", "Charger"), T("Nhiệt độ PMIC", "PMIC temperature")};
+        for (int i = 0; i < 6; i++) {
+            s_batt_vals[i] = kv_row(batt, bkeys[i]);
+        }
+        group_end(batt);
+        refresh_about();
+        break;
+    }
+    default:
+        break;
+    }
+    if (s_guard) {
+        lv_obj_move_foreground(s_guard);     /* the touch guard stays over every page */
+    }
+}
+
 void build_ui()
 {
     memset(s_pages, 0, sizeof(s_pages));
+    memset(s_about_vals, 0, sizeof(s_about_vals));
+    memset(s_batt_vals, 0, sizeof(s_batt_vals));
+    s_pass_title = s_pass_ta = s_eye_lbl = nullptr;
+    s_c5_ver_val = s_sd_val = nullptr;
+    s_guard = nullptr;
     memset(s_lang_check, 0, sizeof(s_lang_check));
     memset(s_tz_check, 0, sizeof(s_tz_check));
     memset(s_speed_check, 0, sizeof(s_speed_check));
@@ -2065,42 +2206,6 @@ void build_ui()
         lv_obj_add_flag(s_wifi_body, LV_OBJ_FLAG_HIDDEN);
     }
 
-    lv_obj_t *pass = make_page(root, T("Mật khẩu", "Password"), PAGE_PASS);
-    s_pass_title = make_text(pass, "", COLOR_SUB);
-    lv_obj_t *pass_row = lv_obj_create(pass);
-    lv_obj_remove_style_all(pass_row);
-    lv_obj_set_width(pass_row, LV_PCT(100));
-    lv_obj_set_height(pass_row, LV_SIZE_CONTENT);
-    lv_obj_set_flex_flow(pass_row, LV_FLEX_FLOW_ROW);
-    lv_obj_set_flex_align(pass_row, LV_FLEX_ALIGN_START, LV_FLEX_ALIGN_CENTER, LV_FLEX_ALIGN_CENTER);
-    lv_obj_set_style_pad_column(pass_row, 12, 0);
-    lv_obj_remove_flag(pass_row, LV_OBJ_FLAG_SCROLLABLE);
-    s_pass_ta = lv_textarea_create(pass_row);
-    lv_obj_set_flex_grow(s_pass_ta, 1);
-    lv_obj_t *eye = lv_obj_create(pass_row);
-    lv_obj_remove_style_all(eye);
-    lv_obj_set_size(eye, 64, 56);
-    lv_obj_add_flag(eye, LV_OBJ_FLAG_CLICKABLE);
-    lv_obj_set_style_radius(eye, 28, 0);
-    lv_obj_set_style_bg_opa(eye, LV_OPA_COVER, LV_STATE_PRESSED);
-    lv_obj_set_style_bg_color(eye, lv_color_hex(COLOR_ROW), LV_STATE_PRESSED);
-    lv_obj_add_event_cb(eye, on_eye_toggle, LV_EVENT_CLICKED, nullptr);
-    s_eye_lbl = lv_label_create(eye);
-    lv_obj_set_style_text_color(s_eye_lbl, lv_color_hex(COLOR_TEXT), 0);
-    lv_label_set_text(s_eye_lbl, LV_SYMBOL_EYE_OPEN);
-    lv_obj_center(s_eye_lbl);
-    lv_textarea_set_one_line(s_pass_ta, true);
-    lv_textarea_set_password_mode(s_pass_ta, true);
-    lv_textarea_set_placeholder_text(s_pass_ta, T("Nhập mật khẩu", "Enter password"));
-    lv_obj_t *kb = phone_keyboard_create(root, s_pass_ta);
-    lv_obj_set_size(kb, LV_PCT(100), 300);
-    lv_obj_align(kb, LV_ALIGN_BOTTOM_MID, 0, -NAV_STRIP_H);    /* above the touch guard */
-    lv_obj_add_event_cb(kb, on_pass_ready, LV_EVENT_READY, nullptr);
-    lv_obj_add_event_cb(kb, on_kb_cancel, LV_EVENT_CANCEL, nullptr);
-    lv_obj_add_event_cb(s_pass_ta, on_pass_click, LV_EVENT_CLICKED, nullptr);
-    lv_obj_add_flag(kb, LV_OBJ_FLAG_HIDDEN);
-    s_kb = kb;
-
     s_bri_slider = build_slider_card(root, T("Màn hình", "Display"), T("Độ sáng", "Brightness"), PAGE_DISPLAY, 5,
                       phone_pref_get("bri", 100), ICONS_BRIGHTNESS, on_brightness, on_brightness_done, &s_bri_val);
     lv_obj_t *to = make_group(s_pages[PAGE_DISPLAY], T("Tự tắt màn hình", "Screen timeout"));
@@ -2160,72 +2265,16 @@ void build_ui()
     }
     lang_update_checks();
 
-    lv_obj_t *tz = make_page(root, T("Múi giờ", "Time zone"), PAGE_TZ);
-    for (int i = 0; i < phone_tz_count() && i < TZ_MAX; i++) {
-        lv_obj_t *row = make_row(tz, phone_tz_label(i), "", on_tz_pick, reinterpret_cast<void *>(static_cast<intptr_t>(i)));
-        s_tz_check[i] = lv_obj_get_child(row, 1);
-    }
-    tz_update_checks();
-
     lv_obj_t *power = make_page(root, T("Nguồn", "Power"), PAGE_POWER);
     make_row(power, T("Tắt nguồn", "Power off"), nullptr, on_power_pick, reinterpret_cast<void *>(PHONE_POWER_OFF));
     make_row(power, T("Khởi động lại", "Restart"), nullptr, on_power_pick, reinterpret_cast<void *>(PHONE_POWER_RESTART));
 
-    build_speed_page(root);
-    build_cell_page(root);
-    build_cellular_page(root);
-    build_mem_page(root);
 
-    lv_obj_t *about = make_page(root, T("Giới thiệu", "About"), PAGE_ABOUT);
-    make_text(about, "KSDIY ESP32-P4C5", COLOR_TEXT);
-    make_text(about, "ESP32-P4 + ESP32-C5 · 480×800", COLOR_SUB);
-    lv_obj_t *dev = make_group(about, T("Thiết bị", "Device"));
-    const char *keys[5] = {"Chip", "RAM", "PSRAM", "Flash", "MAC"};
-    for (int i = 0; i < 5; i++) {
-        s_about_vals[i] = kv_row(dev, keys[i]);
-    }
-    secret_attach(SEC_MAC, s_about_vals[4]);
-    group_end(dev);
-
-    lv_obj_t *sw = make_group(about, T("Phần mềm", "Software"));
-    const esp_app_desc_t *app = esp_app_get_description();
-    char ver[40];
-    sw_row(sw, T("Phiên bản", "Version"), app->version);
-    snprintf(ver, sizeof(ver), "%s %.5s", app->date, app->time);
-    sw_row(sw, T("Ngày build", "Built"), ver);
-    sw_row(sw, "ESP-IDF", esp_get_idf_version());
-    s_c5_ver_val = kv_row(sw, T("Firmware Wi-Fi (C5)", "Wi-Fi firmware (C5)"));
-    snprintf(ver, sizeof(ver), "%d.%d.%d", ESP_HOSTED_VERSION_MAJOR_1, ESP_HOSTED_VERSION_MINOR_1, ESP_HOSTED_VERSION_PATCH_1);
-    sw_row(sw, "ESP-Hosted", ver);
-    snprintf(ver, sizeof(ver), "%d.%d.%d", LVGL_VERSION_MAJOR, LVGL_VERSION_MINOR, LVGL_VERSION_PATCH);
-    sw_row(sw, "LVGL", ver);
-    snprintf(ver, sizeof(ver), "%d.%d.%d", BROOKESIA_CORE_VER_MAJOR, BROOKESIA_CORE_VER_MINOR, BROOKESIA_CORE_VER_PATCH);
-    sw_row(sw, "Brookesia", ver);
-    group_end(sw);
-
-    /* Checked once when the app opens: an I2C address probe per chip */
-    lv_obj_t *hw = make_group(about, T("Phần cứng", "Hardware"));
-    hw_row(hw, T("Màn hình", "Display"), "ST7102 480×800", 0);
-    hw_row(hw, T("Cảm ứng", "Touch"), "ST7123", 0x55);
-    hw_row(hw, "PMIC", "AXP2101", 0x34);
-    hw_row(hw, T("Loa (codec)", "Speaker codec"), "ES8311", 0x18);
-    hw_row(hw, T("Mic (codec)", "Mic codec"), "ES7210", 0x40);
-    hw_row(hw, "IMU", "LSM6DS3TR-C", 0x6A);
-    hw_row(hw, "Camera", "SC2336 (CSI)", 0);
-    s_sd_val = kv_row(hw, T("Thẻ nhớ", "microSD"));
-    group_end(hw);
-    lv_obj_t *batt = make_group(about, T("Pin và nguồn", "Battery and power"));
-    const char *bkeys[6] = {T("Trạng thái", "Status"), T("Mức pin", "Level"), "USB", T("Điện áp hệ thống", "System voltage"),
-                            T("Bộ sạc", "Charger"), T("Nhiệt độ PMIC", "PMIC temperature")};
-    for (int i = 0; i < 6; i++) {
-        s_batt_vals[i] = kv_row(batt, bkeys[i]);
-    }
-    group_end(batt);
-    refresh_about();
 
     /* A touch that starts in the navigation strip must not scroll the page under it. The system
      * reads that gesture straight from the touch panel. */
     lv_obj_t *guard = lv_obj_create(root);
+    s_guard = guard;
     lv_obj_remove_style_all(guard);
     lv_obj_set_size(guard, LV_PCT(100), NAV_STRIP_H);
     lv_obj_align(guard, LV_ALIGN_BOTTOM_MID, 0, 0);
@@ -2295,6 +2344,8 @@ bool PhoneSettings::pause()
 bool PhoneSettings::close()
 {
     phone_cell_set_detail(false);
+    s_root = nullptr;           /* the core deletes the screen: no page is built on it any more */
+    s_guard = nullptr;
     return true;
 }
 

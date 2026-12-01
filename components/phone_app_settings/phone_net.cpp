@@ -2,6 +2,7 @@
 #include "phone_redact.h"
 #include "phone_cell.h"
 #include "phone_locale.h"
+#include "phone_lock.h"
 #include <atomic>
 #include <cstdio>
 #include <cstdlib>
@@ -12,6 +13,7 @@
 #include "esp_log.h"
 #include "esp_netif.h"
 #include "esp_netif_sntp.h"
+#include "esp_system.h"
 #include "esp_timer.h"
 #include "esp_wifi.h"
 #include "nvs.h"
@@ -28,6 +30,11 @@ namespace {
 constexpr int POLL_MS = 5000;
 constexpr uint64_t RETRY_US = 5000000;
 constexpr uint64_t RETRY_DROP_US = 1000000;   // first retry after an established link was dropped
+/* The C5 stops answering (seen 2026-11-30: the SDIO receive buffer could not be allocated, every RPC timed out
+ * from then on, the status bar still showed Wi-Fi). After this many status polls in a row without an answer
+ * (ESP_FAIL or a Hosted RPC error; ESP_ERR_WIFI_NOT_CONNECT is an answer: the AP went away) Wi-Fi counts as down (4G may take over); the board restarts once the screen is locked, DEAD_RESTART_US later. */
+constexpr int DEAD_POLLS = 3;
+constexpr int64_t DEAD_RESTART_US = 60LL * 1000000;
 constexpr int SAME_TRIES = 3;                 // attempts on one network before moving to the next saved one
 constexpr int MAX_SAVED = 5;
 constexpr char NVS_NS[] = "phone";
@@ -321,6 +328,8 @@ bool wifi_start()
 void worker(void *)
 {
     bool wifi_failed_logged = false;
+    int no_answer = 0;          // status polls in a row the C5 did not answer
+    int64_t dead_since = 0;     // when Wi-Fi was given up as down because the C5 did not answer
     for (;;) {
         if (!s_ready) {
             if (!wifi_start() && !wifi_failed_logged) {
@@ -335,9 +344,50 @@ void worker(void *)
             }
             /* Asking the C5 for AP info while not associated only logs an RPC error */
             wifi_ap_record_t ap = {};
-            if (connected && esp_wifi_sta_get_ap_info(&ap) == ESP_OK) {
-                Lock l;
-                s_st.rssi = ap.rssi;
+            if (!s_enabled) {
+                no_answer = 0;          /* switched off by the user: nothing to bring back */
+                dead_since = 0;
+            }
+            if (!connected && !dead_since) {
+                no_answer = 0;          /* dropped by the AP (its event came): misses before it do not count */
+            }
+            if (connected || dead_since) {
+                const esp_err_t err = esp_wifi_sta_get_ap_info(&ap);
+                if (err == ESP_OK) {
+                    if (dead_since) {
+                        ESP_LOGW(TAG, "the Wi-Fi chip answers again");
+                        dead_since = 0;
+                        Lock l;
+                        s_st.wifi_connected = true;
+                    }
+                    no_answer = 0;
+                    Lock l;
+                    s_st.rssi = ap.rssi;
+                } else if (err == ESP_ERR_WIFI_NOT_CONNECT) {
+                    /* the C5 answered: the AP is gone (router off, out of range), its disconnect event
+                     * follows and the retries take over; not a dead chip, no restart */
+                    if (dead_since) {
+                        ESP_LOGW(TAG, "the Wi-Fi chip answers again (not associated)");
+                        dead_since = 0;
+                    }
+                    no_answer = 0;
+                } else if (!dead_since && ++no_answer >= DEAD_POLLS) {
+                    ESP_LOGE(TAG, "the Wi-Fi chip does not answer (%d polls): Wi-Fi down", no_answer);
+                    dead_since = esp_timer_get_time();
+                    {
+                        Lock l;
+                        s_st.wifi_connected = false;
+                        s_st.wifi_connecting = false;
+                        s_st.rssi = 0;
+                    }
+                    phone_cell_wifi_changed();      /* 4G takes over when it is on */
+                }
+            }
+            /* Nothing short of a restart brings the link to the C5 back: wait until the phone is not in use */
+            if (dead_since && esp_timer_get_time() - dead_since >= DEAD_RESTART_US && phone_lock_is_locked()) {
+                ESP_LOGE(TAG, "the Wi-Fi chip still does not answer: restart");
+                vTaskDelay(pdMS_TO_TICKS(500));
+                esp_restart();
             }
         }
         vTaskDelay(pdMS_TO_TICKS(POLL_MS));

@@ -1,0 +1,34 @@
+esp_hls_stream 1.0.4: an HLS open that fails (station unreachable, HTTP error) leaves the data IO created by
+cache_open() and the data bus allocated: _hls_close() returned at once without a fetcher, and _hls_delete() did
+not close. ~5.6 KB of PSRAM lost per radio player whose first open failed (measured 2026-12-01).
+Applied at configure time by CMakeLists.txt.
+
+--- a/src/hls_io.c	2026-12-01 08:05:57.027770479 +0700
++++ b/src/hls_io.c	2026-12-01 08:05:57.032288281 +0700
+@@ -515,12 +515,15 @@
+ static esp_gmf_err_t _hls_close(esp_gmf_io_handle_t io)
+ {
+     hls_io_t *hls_io = (hls_io_t *)io;
+-    if (hls_io == NULL || hls_io->hls_fetcher == NULL) {
++    if (hls_io == NULL) {
+         return ESP_GMF_IO_FAIL;
+     }
+     hls_io->media_remain = 0;
+-    hls_fetcher_close(hls_io->hls_fetcher);
+-    hls_io->hls_fetcher = NULL;
++    /* A failed open leaves no fetcher but may leave the data IO it created: free that too */
++    if (hls_io->hls_fetcher) {
++        hls_fetcher_close(hls_io->hls_fetcher);
++        hls_io->hls_fetcher = NULL;
++    }
+     hls_io->prev_io_tag = NULL;
+ 
+     if (hls_io->io) {
+@@ -551,6 +554,7 @@
+ {
+     hls_io_t *hls_io = (hls_io_t *)io;
+     ESP_LOGD(TAG, "Delete, %s-%p", OBJ_GET_TAG(hls_io), hls_io);
++    _hls_close(io);     /* the data IO of an open that failed, never closed by the pipeline */
+     void *cfg = OBJ_GET_CFG(io);
+     if (cfg) {
+         esp_gmf_oal_free(cfg);

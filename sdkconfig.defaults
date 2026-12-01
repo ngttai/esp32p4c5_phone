@@ -67,6 +67,12 @@ CONFIG_LV_USE_SNAPSHOT=y
 CONFIG_IDF_EXPERIMENTAL_FEATURES=y
 CONFIG_LV_BUILD_EXAMPLES=n
 CONFIG_LV_GRADIENT_MAX_STOPS=8
+# Draw on both cores: LVGL's software renderer splits each frame among 2 draw threads (FreeRTOS tasks "swdraw",
+# no core affinity), the LVGL task only dispatches. Home scroll was 95% CPU0 at 13 fps with CPU1 idle (perf 2026-11-30).
+# A draw thread used at most ~1.6 KB of its stack in a full bench round (all apps, video, camera): 4 KB each.
+CONFIG_LV_OS_FREERTOS=y
+CONFIG_LV_DRAW_SW_DRAW_UNIT_CNT=2
+CONFIG_LV_DRAW_THREAD_STACK_SIZE=4096
 
 CONFIG_MBEDTLS_EXTERNAL_MEM_ALLOC=y
 CONFIG_MBEDTLS_DYNAMIC_BUFFER=y

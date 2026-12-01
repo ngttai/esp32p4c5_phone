@@ -1359,7 +1359,7 @@ void on_timer(lv_timer_t *)
     }
 }
 
-void add_dir(const std::string &dir, int depth)
+void add_dir(std::vector<std::string> &out, const std::string &dir, int depth)
 {
     DIR *d = opendir(dir.c_str());
     if (!d) {
@@ -1367,7 +1367,7 @@ void add_dir(const std::string &dir, int depth)
     }
     std::vector<std::string> subdirs;
     while (struct dirent *e = readdir(d)) {
-        if (static_cast<int>(s_files.size()) >= MAX_FILES || e->d_name[0] == '.') {
+        if (static_cast<int>(out.size()) >= MAX_FILES || e->d_name[0] == '.') {
             continue;
         }
         const std::string path = dir + "/" + e->d_name;
@@ -1377,26 +1377,64 @@ void add_dir(const std::string &dir, int depth)
                 subdirs.push_back(path);
             }
         } else if (dot && (strcasecmp(dot, ".avi") == 0 || strcasecmp(dot, ".mp4") == 0)) {
-            s_files.push_back(path);
+            out.push_back(path);
         }
     }
     closedir(d);
     for (const std::string &s : subdirs) {
-        add_dir(s, depth - 1);
+        add_dir(out, s, depth - 1);
     }
 }
 
-void build_list()
+/* The card is searched in a task (~120 ms for two levels of folders): the app shows at once and the
+ * list fills in when the search is over. A search the app no longer waits for (closed, or a newer
+ * search) is dropped by whichever side finishes last. */
+enum { SCAN_RUNNING, SCAN_DONE, SCAN_DROPPED };
+struct Scan {
+    std::vector<std::string> files;
+    std::atomic<int> state{SCAN_RUNNING};
+};
+Scan *s_scan;               // the search the list waits for (LVGL task only)
+lv_timer_t *s_scan_timer;
+
+void scan_task(void *arg)
+{
+    Scan *scan = static_cast<Scan *>(arg);
+    add_dir(scan->files, CARD, SCAN_DEPTH);
+    std::sort(scan->files.begin(), scan->files.end(), [](const std::string & a, const std::string & b) {
+        return strcasecmp(a.c_str(), b.c_str()) < 0;
+    });
+    if (scan->state.exchange(SCAN_DONE) == SCAN_DROPPED) {
+        delete scan;
+    }
+    vTaskDelete(nullptr);
+}
+
+void drop_scan()
+{
+    if (s_scan_timer) {
+        lv_timer_delete(s_scan_timer);
+        s_scan_timer = nullptr;
+    }
+    if (s_scan && s_scan->state.exchange(SCAN_DROPPED) == SCAN_DONE) {
+        delete s_scan;
+    }
+    s_scan = nullptr;
+}
+
+void list_message(const char *text)
+{
+    lv_obj_t *l = lv_label_create(s_list);
+    lv_obj_set_width(l, LV_PCT(100));
+    lv_obj_set_style_text_color(l, lv_color_hex(COLOR_SUB), 0);
+    lv_obj_set_style_text_align(l, LV_TEXT_ALIGN_CENTER, 0);
+    lv_obj_set_style_pad_top(l, 100, 0);
+    lv_label_set_text(l, text);
+}
+
+void fill_list()
 {
     lv_obj_clean(s_list);
-    s_files.clear();
-    const bool mounted = phone_storage_get(nullptr, nullptr) == PHONE_STORAGE_MOUNTED;
-    if (mounted) {
-        add_dir(CARD, SCAN_DEPTH);
-        std::sort(s_files.begin(), s_files.end(), [](const std::string & a, const std::string & b) {
-            return strcasecmp(a.c_str(), b.c_str()) < 0;
-        });
-    }
     for (size_t i = 0; i < s_files.size(); i++) {
         lv_obj_t *row = lv_button_create(s_list);
         lv_obj_remove_style_all(row);
@@ -1418,15 +1456,46 @@ void build_list()
         lv_obj_align(name, LV_ALIGN_LEFT_MID, 52, 0);
     }
     if (s_files.empty()) {
-        lv_obj_t *l = lv_label_create(s_list);
-        lv_obj_set_width(l, LV_PCT(100));
-        lv_obj_set_style_text_color(l, lv_color_hex(COLOR_SUB), 0);
-        lv_obj_set_style_text_align(l, LV_TEXT_ALIGN_CENTER, 0);
-        lv_obj_set_style_pad_top(l, 100, 0);
-        lv_label_set_text(l, mounted ? T("Chưa có video.\nChép tệp .avi dạng MJPEG vào thẻ nhớ.",
-                                         "No videos yet.\nCopy MJPEG .avi files to the card.")
-                          : T("Không có thẻ nhớ", "No microSD card"));
+        list_message(T("Chưa có video.\nChép tệp .avi dạng MJPEG vào thẻ nhớ.", "No videos yet.\nCopy MJPEG .avi files to the card."));
     }
+}
+
+void scan_poll(lv_timer_t *)
+{
+    if (!s_scan || s_scan->state.load() != SCAN_DONE) {
+        return;
+    }
+    s_files = std::move(s_scan->files);
+    delete s_scan;
+    s_scan = nullptr;
+    lv_timer_delete(s_scan_timer);
+    s_scan_timer = nullptr;
+    fill_list();
+}
+
+void build_list()
+{
+    drop_scan();
+    lv_obj_clean(s_list);
+    s_files.clear();
+    if (phone_storage_get(nullptr, nullptr) != PHONE_STORAGE_MOUNTED) {
+        list_message(T("Không có thẻ nhớ", "No microSD card"));
+        return;
+    }
+    Scan *scan = new Scan();
+    if (xTaskCreate(scan_task, "video_scan", 4096, scan, 3, nullptr) != pdPASS) {
+        /* no room for the task: search here */
+        add_dir(scan->files, CARD, SCAN_DEPTH);
+        std::sort(scan->files.begin(), scan->files.end(), [](const std::string & a, const std::string & b) {
+            return strcasecmp(a.c_str(), b.c_str()) < 0;
+        });
+        s_files = std::move(scan->files);
+        delete scan;
+        fill_list();
+        return;
+    }
+    s_scan = scan;
+    s_scan_timer = lv_timer_create(scan_poll, 10, nullptr);
 }
 
 void build_ui()
@@ -1641,6 +1710,7 @@ bool PhoneVideo::back()
 
 bool PhoneVideo::close()
 {
+    drop_scan();
     stop_player();
     phone_storage_release(HOLD_NAME);
     /* the image still points at a picture buffer until the core deletes the screen */

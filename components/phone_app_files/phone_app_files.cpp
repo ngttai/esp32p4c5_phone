@@ -55,6 +55,9 @@ const char *TAG = "phone_files";
 
 constexpr const char *ROOT = PHONE_SD_ROOT;
 constexpr int MAX_ENTRIES = 300;
+/* A row costs ~2-3 ms to build: the first screen is built when the folder opens, the rest just after */
+constexpr size_t FIRST_ROWS = 12;
+constexpr size_t FILL_BATCH = 8;
 constexpr int HEADER_H = 64;
 constexpr int FOOTER_H = 64;        // storage line + the navigation gesture strip
 
@@ -88,6 +91,8 @@ lv_obj_t *s_usb_state;
 lv_obj_t *s_usb_msg;        // why the USB drive could not start
 lv_obj_t *s_usb_off;        // "Turn off" button of the USB panel
 lv_timer_t *s_timer;
+lv_timer_t *s_fill;         // adds the rows below the first screen, a batch per tick
+size_t s_fill_next;
 std::string s_dir;
 std::vector<Entry> s_entries;
 int s_selected = -1;
@@ -772,8 +777,68 @@ void on_up(lv_event_t *)
     }
 }
 
+void add_row(size_t i)
+{
+    const Entry &e = s_entries[i];
+    lv_obj_t *row = lv_button_create(s_list);
+    lv_obj_remove_style_all(row);
+    lv_obj_set_size(row, LV_PCT(100), 56);
+    lv_obj_set_style_radius(row, 12, 0);
+    lv_obj_set_style_bg_opa(row, LV_OPA_COVER, 0);
+    lv_obj_set_style_bg_color(row, lv_color_hex(COLOR_ROW), 0);
+    lv_obj_set_style_bg_color(row, lv_color_hex(0x3A444E), LV_STATE_PRESSED);
+    void *user = reinterpret_cast<void *>(static_cast<intptr_t>(i));
+    lv_obj_add_event_cb(row, on_row, LV_EVENT_SHORT_CLICKED, user);
+    lv_obj_add_event_cb(row, on_row, LV_EVENT_LONG_PRESSED, user);
+
+    lv_obj_t *icon = lv_label_create(row);
+    lv_obj_set_style_text_font(icon, &lv_font_montserrat_24, 0);
+    lv_obj_set_style_text_color(icon, lv_color_hex(e.is_dir ? COLOR_FOLDER : COLOR_SUB), 0);
+    lv_label_set_text(icon, icon_for(e));
+    lv_obj_align(icon, LV_ALIGN_LEFT_MID, 14, 0);
+
+    lv_obj_t *size = nullptr;
+    if (!e.is_dir) {
+        char buf[24];
+        format_size(buf, sizeof(buf), e.size);
+        size = lv_label_create(row);
+        lv_obj_set_style_text_color(size, lv_color_hex(COLOR_SUB), 0);
+        lv_obj_set_style_text_font(size, phone_font_by_size(16), 0);
+        lv_label_set_text(size, buf);
+        lv_obj_align(size, LV_ALIGN_RIGHT_MID, -14, 0);
+    }
+    lv_obj_t *name = lv_label_create(row);
+    lv_label_set_long_mode(name, LV_LABEL_LONG_MODE_DOTS);
+    lv_obj_set_width(name, e.is_dir ? 380 : 290);
+    lv_obj_set_height(name, lv_font_get_line_height(phone_font_by_size(20)));
+    lv_label_set_text(name, e.name.c_str());
+    lv_obj_align(name, LV_ALIGN_LEFT_MID, 54, 0);
+}
+
+/* Rows past the first screen: a batch per tick, so that the folder shows at once */
+void fill_tick(lv_timer_t *)
+{
+    const size_t end = std::min(s_entries.size(), s_fill_next + FILL_BATCH);
+    for (; s_fill_next < end; s_fill_next++) {
+        add_row(s_fill_next);
+    }
+    if (s_fill_next >= s_entries.size()) {
+        lv_timer_delete(s_fill);
+        s_fill = nullptr;
+    }
+}
+
+void stop_fill()
+{
+    if (s_fill) {
+        lv_timer_delete(s_fill);
+        s_fill = nullptr;
+    }
+}
+
 void show_dir()
 {
+    stop_fill();
     lv_obj_clean(s_list);
     const phone_storage_state_t state = phone_storage_get(nullptr, nullptr);
     if (state != PHONE_STORAGE_MOUNTED) {
@@ -790,41 +855,12 @@ void show_dir()
     }
     scan();
     lv_label_set_text(s_path, s_dir.size() > strlen(ROOT) ? s_dir.c_str() + strlen(ROOT) : "/");
-    for (size_t i = 0; i < s_entries.size(); i++) {
-        const Entry &e = s_entries[i];
-        lv_obj_t *row = lv_button_create(s_list);
-        lv_obj_remove_style_all(row);
-        lv_obj_set_size(row, LV_PCT(100), 56);
-        lv_obj_set_style_radius(row, 12, 0);
-        lv_obj_set_style_bg_opa(row, LV_OPA_COVER, 0);
-        lv_obj_set_style_bg_color(row, lv_color_hex(COLOR_ROW), 0);
-        lv_obj_set_style_bg_color(row, lv_color_hex(0x3A444E), LV_STATE_PRESSED);
-        void *user = reinterpret_cast<void *>(static_cast<intptr_t>(i));
-        lv_obj_add_event_cb(row, on_row, LV_EVENT_SHORT_CLICKED, user);
-        lv_obj_add_event_cb(row, on_row, LV_EVENT_LONG_PRESSED, user);
-
-        lv_obj_t *icon = lv_label_create(row);
-        lv_obj_set_style_text_font(icon, &lv_font_montserrat_24, 0);
-        lv_obj_set_style_text_color(icon, lv_color_hex(e.is_dir ? COLOR_FOLDER : COLOR_SUB), 0);
-        lv_label_set_text(icon, icon_for(e));
-        lv_obj_align(icon, LV_ALIGN_LEFT_MID, 14, 0);
-
-        lv_obj_t *size = nullptr;
-        if (!e.is_dir) {
-            char buf[24];
-            format_size(buf, sizeof(buf), e.size);
-            size = lv_label_create(row);
-            lv_obj_set_style_text_color(size, lv_color_hex(COLOR_SUB), 0);
-            lv_obj_set_style_text_font(size, phone_font_by_size(16), 0);
-            lv_label_set_text(size, buf);
-            lv_obj_align(size, LV_ALIGN_RIGHT_MID, -14, 0);
-        }
-        lv_obj_t *name = lv_label_create(row);
-        lv_label_set_long_mode(name, LV_LABEL_LONG_MODE_DOTS);
-        lv_obj_set_width(name, e.is_dir ? 380 : 290);
-        lv_obj_set_height(name, lv_font_get_line_height(phone_font_by_size(20)));
-        lv_label_set_text(name, e.name.c_str());
-        lv_obj_align(name, LV_ALIGN_LEFT_MID, 54, 0);
+    s_fill_next = std::min(s_entries.size(), FIRST_ROWS);
+    for (size_t i = 0; i < s_fill_next; i++) {
+        add_row(i);
+    }
+    if (s_fill_next < s_entries.size()) {
+        s_fill = lv_timer_create(fill_tick, 1, nullptr);
     }
     if (s_entries.empty()) {
         lv_obj_t *l = lv_label_create(s_list);
@@ -1220,6 +1256,7 @@ bool PhoneFiles::pause()
 
 bool PhoneFiles::close()
 {
+    stop_fill();
     usb_stop();
     if (s_timer) {
         lv_timer_delete(s_timer);

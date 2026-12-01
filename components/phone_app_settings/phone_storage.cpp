@@ -57,7 +57,8 @@ extern "C" void phone_storage_start(void)
 extern "C" phone_storage_state_t phone_storage_get(uint64_t *total, uint64_t *free)
 {
     auto state = static_cast<phone_storage_state_t>(s_state.load());
-    if (state == PHONE_STORAGE_MOUNTED) {
+    /* the sizes cost a FAT call: only when asked for (most callers want the state) */
+    if (state == PHONE_STORAGE_MOUNTED && (total || free)) {
         uint64_t t = 0, f = 0;
         if (esp_vfs_fat_info(CONFIG_BSP_SD_MOUNT_POINT, &t, &f) != ESP_OK) {
             t = f = 0;
