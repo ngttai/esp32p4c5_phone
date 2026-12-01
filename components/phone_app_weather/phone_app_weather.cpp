@@ -1,7 +1,11 @@
 /*
- * Weather app: current conditions and a 7-day forecast for a city picked from a list.
+ * Weather app: current conditions and a 7-day forecast for a city picked from a list, or for the
+ * current location.
  *
- * Data comes from the open-meteo.com forecast API (HTTPS, no key). The request runs in a short
+ * Data comes from the open-meteo.com forecast API (HTTPS, no key). The current location comes from
+ * beaconDB (an open location service, API of the former Mozilla Location Service): the nearby Wi-Fi
+ * networks when it knows them, else the IP address, which it falls back to by itself. Its name comes
+ * from BigDataCloud's free reverse geocoding for client apps (no key). The request runs in a short
  * task that never touches the UI: it fills a result that the LVGL timer picks up.
  * The weather icons are drawn with plain LVGL objects, so there is no image or icon font.
  */
@@ -14,7 +18,10 @@
 #include "cJSON.h"
 #include "esp_crt_bundle.h"
 #include "esp_http_client.h"
+#include "esp_event.h"
 #include "esp_log.h"
+#include "esp_wifi.h"
+#include "freertos/semphr.h"
 #include "freertos/FreeRTOS.h"
 #include "freertos/task.h"
 #include "bsp/esp-bsp.h"
@@ -81,6 +88,21 @@ const City CITIES[] = {
 };
 constexpr int CITY_COUNT = sizeof(CITIES) / sizeof(CITIES[0]);
 constexpr int CITY_DEFAULT = 1;
+constexpr int CITY_HERE = CITY_COUNT;       // "Current location", after the list in the preference
+
+constexpr int SCAN_MAX = 20;                // strongest networks sent to beaconDB
+constexpr int SCAN_WAIT_MS = 20000;         // a full scan of 2.4 and 5 GHz took 10 s on the board with the defaults
+
+/* The current location: degrees x 10000, kept in the preferences so a failed lookup uses the last one */
+struct Here {
+    int lat, lon;
+    int accuracy;           // m
+    bool by_wifi;           // false: from the IP address
+    bool valid;
+    char city[48];          // empty: not known (not kept across a restart)
+    char region[48];        // province
+};
+Here s_here;                // written by the fetch task while F_BUSY
 
 enum Kind { K_CLEAR, K_PARTLY, K_CLOUDY, K_FOG, K_RAIN, K_STORM, K_SNOW };
 
@@ -105,6 +127,7 @@ enum Fetch { F_IDLE, F_BUSY, F_DONE, F_FAILED };
 lv_obj_t *s_root;
 lv_obj_t *s_city_btn;
 lv_obj_t *s_updated;
+lv_obj_t *s_place;          // under the header: city and province of the current location
 lv_obj_t *s_content;
 lv_obj_t *s_cities;         // city picker page
 int s_city;
@@ -113,6 +136,7 @@ bool s_have_wx;
 Weather s_new;              // written by the fetch task while F_BUSY
 std::atomic<int> s_fetch{F_IDLE};
 int s_fetch_city;
+bool s_wait_net;            // offline at the last try: fetch as soon as the network is up
 
 Kind code_kind(int code)
 {
@@ -300,25 +324,36 @@ bool parse(const char *body, Weather &wx)
     return ok;
 }
 
-void fetch_task(void *)
+/* Degrees x 10000 as text, without float formatting */
+void coord_text(int v, char *out, size_t len)
 {
-    const City &c = CITIES[s_fetch_city];
-    char url[384];
-    snprintf(url, sizeof(url),
-             "https://api.open-meteo.com/v1/forecast?latitude=%s&longitude=%s"
-             "&current=temperature_2m,apparent_temperature,relative_humidity_2m,weather_code,wind_speed_10m,is_day"
-             "&daily=weather_code,temperature_2m_max,temperature_2m_min,precipitation_probability_max"
-             "&timezone=auto&forecast_days=%d", c.lat, c.lon, DAYS);
+    snprintf(out, len, "%s%d.%04d", v < 0 ? "-" : "", abs(v) / 10000, abs(v) % 10000);
+}
+
+/* Body of an HTTPS request into body (BODY_MAX), returns the HTTP status or -1 */
+int http_request(const char *url, const char *post, char *body)
+{
     esp_http_client_config_t cfg = {};
     cfg.url = url;
     cfg.timeout_ms = 10000;
     cfg.buffer_size = 2048;
     cfg.buffer_size_tx = 1024;      /* the request line alone is over 300 bytes: the default 512 is too small */
     cfg.crt_bundle_attach = esp_crt_bundle_attach;
-    bool ok = false;
-    char *body = static_cast<char *>(malloc(BODY_MAX));
+    cfg.user_agent = "KSDIY-Phone-Weather/1.0";     /* beaconDB asks clients to identify themselves */
+    cfg.method = post ? HTTP_METHOD_POST : HTTP_METHOD_GET;
     esp_http_client_handle_t client = esp_http_client_init(&cfg);
-    const esp_err_t err = body && client ? esp_http_client_open(client, 0) : ESP_ERR_NO_MEM;
+    if (!client) {
+        return -1;
+    }
+    const int post_len = post ? strlen(post) : 0;
+    if (post) {
+        esp_http_client_set_header(client, "Content-Type", "application/json");
+    }
+    int status = -1;
+    esp_err_t err = esp_http_client_open(client, post_len);
+    if (err == ESP_OK && post && esp_http_client_write(client, post, post_len) != post_len) {
+        err = ESP_FAIL;
+    }
     if (err == ESP_OK) {
         esp_http_client_fetch_headers(client);
         size_t len = 0;
@@ -327,19 +362,170 @@ void fetch_task(void *)
             len += n;
         }
         body[len] = '\0';
-        const int status = esp_http_client_get_status_code(client);
+        status = esp_http_client_get_status_code(client);
+    } else {
+        ESP_LOGE(TAG, "request failed: %s", esp_err_to_name(err));
+    }
+    esp_http_client_close(client);
+    esp_http_client_cleanup(client);
+    return status;
+}
+
+SemaphoreHandle_t s_scan_sem;
+
+void on_scan_done(void *, esp_event_base_t, int32_t, void *)
+{
+    xSemaphoreGive(s_scan_sem);
+}
+
+/* Nearby networks as beaconDB wants them, the strongest SCAN_MAX. Hidden networks and those whose name
+ * ends in "_nomap" (their owners opted out of location services) are left out. No scan when Wi-Fi is off
+ * (4G only) or busy: beaconDB then uses the IP address. */
+cJSON *scan_networks()
+{
+    cJSON *list = cJSON_CreateArray();
+    if (!phone_net_is_enabled() || !phone_net_ready()) {
+        return list;
+    }
+    if (!s_scan_sem) {
+        s_scan_sem = xSemaphoreCreateBinary();
+    }
+    xSemaphoreTake(s_scan_sem, 0);
+    esp_event_handler_instance_t h = nullptr;
+    esp_event_handler_instance_register(WIFI_EVENT, WIFI_EVENT_SCAN_DONE, on_scan_done, nullptr, &h);
+    /* shorter dwell per channel than the default (120 ms): about 40 channels on the C5 */
+    wifi_scan_config_t sc = {};
+    sc.scan_type = WIFI_SCAN_TYPE_ACTIVE;
+    sc.scan_time.active.min = 30;
+    sc.scan_time.active.max = 80;
+    const esp_err_t err = esp_wifi_scan_start(&sc, false);
+    const bool done = err == ESP_OK && xSemaphoreTake(s_scan_sem, pdMS_TO_TICKS(SCAN_WAIT_MS)) == pdTRUE;
+    esp_event_handler_instance_unregister(WIFI_EVENT, WIFI_EVENT_SCAN_DONE, h);
+    uint16_t n = 0;
+    if (done) {
+        esp_wifi_scan_get_ap_num(&n);
+    } else {
+        ESP_LOGW(TAG, "no Wi-Fi scan (%s): location by IP", esp_err_to_name(err == ESP_OK ? ESP_ERR_TIMEOUT : err));
+        if (err == ESP_OK) {
+            esp_wifi_scan_stop();
+        }
+    }
+    /* fetch every record (the C5 frees its list on this call); they come strongest first */
+    auto *aps = n ? static_cast<wifi_ap_record_t *>(calloc(n, sizeof(wifi_ap_record_t))) : nullptr;
+    if (aps && esp_wifi_scan_get_ap_records(&n, aps) == ESP_OK) {
+        int used = 0;
+        for (int i = 0; i < n && used < SCAN_MAX; i++) {
+            const char *ssid = reinterpret_cast<const char *>(aps[i].ssid);
+            const size_t sl = strlen(ssid);
+            if (sl == 0 || (sl >= 6 && strcmp(ssid + sl - 6, "_nomap") == 0)) {
+                continue;
+            }
+            char mac[18];
+            snprintf(mac, sizeof(mac), "%02x:%02x:%02x:%02x:%02x:%02x", aps[i].bssid[0], aps[i].bssid[1],
+                     aps[i].bssid[2], aps[i].bssid[3], aps[i].bssid[4], aps[i].bssid[5]);
+            cJSON *ap = cJSON_CreateObject();
+            cJSON_AddStringToObject(ap, "macAddress", mac);
+            cJSON_AddNumberToObject(ap, "signalStrength", aps[i].rssi);
+            cJSON_AddNumberToObject(ap, "channel", aps[i].primary);
+            cJSON_AddItemToArray(list, ap);
+            used++;
+        }
+    }
+    free(aps);
+    return list;
+}
+
+/* Name of s_here (city and province) from BigDataCloud; left empty when the lookup fails */
+void name_place(char *body)
+{
+    char lat[16], lon[16], url[200];
+    coord_text(s_here.lat, lat, sizeof(lat));
+    coord_text(s_here.lon, lon, sizeof(lon));
+    snprintf(url, sizeof(url), "https://api.bigdatacloud.net/data/reverse-geocode-client?latitude=%s&longitude=%s"
+             "&localityLanguage=%s", lat, lon, phone_lang_get() == PHONE_LANG_VI ? "vi" : "en");
+    s_here.city[0] = s_here.region[0] = '\0';
+    const int status = http_request(url, nullptr, body);
+    cJSON *root = status == 200 ? cJSON_Parse(body) : nullptr;
+    const cJSON *city = cJSON_GetObjectItem(root, "city");
+    if (!cJSON_IsString(city) || !city->valuestring[0]) {
+        city = cJSON_GetObjectItem(root, "locality");
+    }
+    const cJSON *region = cJSON_GetObjectItem(root, "principalSubdivision");
+    if (cJSON_IsString(city)) {
+        strlcpy(s_here.city, city->valuestring, sizeof(s_here.city));
+    }
+    if (cJSON_IsString(region) && strcmp(region->valuestring, s_here.city) != 0) {
+        strlcpy(s_here.region, region->valuestring, sizeof(s_here.region));
+    }
+    if (!s_here.city[0]) {
+        ESP_LOGW(TAG, "no place name: HTTP %d", status);
+    }
+    cJSON_Delete(root);
+}
+
+/* The current location into s_here; false keeps the last one */
+bool locate(char *body)
+{
+    cJSON *req = cJSON_CreateObject();
+    cJSON_AddBoolToObject(req, "considerIp", true);
+    cJSON *aps = scan_networks();
+    const int sent = cJSON_GetArraySize(aps);
+    cJSON_AddItemToObject(req, "wifiAccessPoints", aps);
+    char *post = cJSON_PrintUnformatted(req);
+    cJSON_Delete(req);
+    const int status = post ? http_request("https://api.beacondb.net/v1/geolocate", post, body) : -1;
+    cJSON_free(post);
+    cJSON *root = status == 200 ? cJSON_Parse(body) : nullptr;
+    const cJSON *loc = cJSON_GetObjectItem(root, "location");
+    const cJSON *lat = cJSON_GetObjectItem(loc, "lat");
+    const cJSON *lng = cJSON_GetObjectItem(loc, "lng");
+    const bool ok = cJSON_IsNumber(lat) && cJSON_IsNumber(lng);
+    if (ok) {
+        s_here.lat = static_cast<int>(lround(lat->valuedouble * 10000));
+        s_here.lon = static_cast<int>(lround(lng->valuedouble * 10000));
+        s_here.accuracy = json_int(root, "accuracy");
+        s_here.by_wifi = !cJSON_IsString(cJSON_GetObjectItem(root, "fallback"));     /* "ipf": by IP */
+        s_here.valid = true;
+        /* no coordinates in the log */
+        ESP_LOGI(TAG, "location: %d networks sent, %s, accuracy %d m", sent, s_here.by_wifi ? "by Wi-Fi" : "by IP",
+                 s_here.accuracy);
+    } else {
+        ESP_LOGE(TAG, "no location: HTTP %d, %d networks sent", status, sent);
+    }
+    cJSON_Delete(root);
+    if (ok) {
+        name_place(body);
+    }
+    return ok;
+}
+
+void fetch_task(void *)
+{
+    char *body = static_cast<char *>(malloc(BODY_MAX));
+    bool ok = false;
+    char lat[16], lon[16];
+    if (body && s_fetch_city == CITY_HERE) {
+        locate(body);           /* on failure the last known location is used */
+        coord_text(s_here.lat, lat, sizeof(lat));
+        coord_text(s_here.lon, lon, sizeof(lon));
+    } else {
+        strlcpy(lat, CITIES[s_fetch_city < CITY_COUNT ? s_fetch_city : CITY_DEFAULT].lat, sizeof(lat));
+        strlcpy(lon, CITIES[s_fetch_city < CITY_COUNT ? s_fetch_city : CITY_DEFAULT].lon, sizeof(lon));
+    }
+    if (body && (s_fetch_city != CITY_HERE || s_here.valid)) {
+        char url[384];
+        snprintf(url, sizeof(url),
+                 "https://api.open-meteo.com/v1/forecast?latitude=%s&longitude=%s"
+                 "&current=temperature_2m,apparent_temperature,relative_humidity_2m,weather_code,wind_speed_10m,is_day"
+                 "&daily=weather_code,temperature_2m_max,temperature_2m_min,precipitation_probability_max"
+                 "&timezone=auto&forecast_days=%d", lat, lon, DAYS);
+        const int status = http_request(url, nullptr, body);
         s_new = {};
         s_new.city = s_fetch_city;
         ok = status == 200 && parse(body, s_new);
         if (!ok) {
-            ESP_LOGE(TAG, "bad answer: HTTP %d, %u bytes", status, static_cast<unsigned>(len));
+            ESP_LOGE(TAG, "bad answer: HTTP %d", status);
         }
-    } else {
-        ESP_LOGE(TAG, "request failed: %s", esp_err_to_name(err));
-    }
-    if (client) {
-        esp_http_client_close(client);
-        esp_http_client_cleanup(client);
     }
     free(body);
     s_new.fetched = time(nullptr);
@@ -356,7 +542,9 @@ void start_fetch()
     if (s_fetch == F_BUSY) {
         return;
     }
+    s_wait_net = false;
     if (!phone_net_online()) {
+        s_wait_net = true;
         if (!s_have_wx) {
             show_message(T("Chưa có Internet (Wi-Fi hoặc 4G)", "No Internet (Wi-Fi or 4G)"), true);
         }
@@ -509,7 +697,21 @@ void show_weather()
     lv_obj_t *credit = lv_label_create(s_content);
     lv_obj_set_style_text_color(credit, lv_color_hex(COLOR_SUB), 0);
     lv_obj_set_style_text_font(credit, phone_font_by_size(14), 0);
-    lv_label_set_text(credit, T("Dữ liệu: open-meteo.com", "Data: open-meteo.com"));
+    if (wx.city == CITY_HERE) {
+        char acc[16];
+        if (s_here.accuracy >= 1000) {
+            snprintf(acc, sizeof(acc), "%d km", (s_here.accuracy + 500) / 1000);
+        } else {
+            snprintf(acc, sizeof(acc), "%d m", s_here.accuracy);
+        }
+        lv_label_set_text_fmt(credit, "%s %s, ±%s\n%s", T("Vị trí theo", "Location by"),
+                              s_here.by_wifi ? "Wi-Fi" : "IP", acc,
+                              s_here.city[0] ? T("Dữ liệu: open-meteo.com, beaconDB, BigDataCloud", "Data: open-meteo.com, beaconDB, BigDataCloud")
+                                            : T("Dữ liệu: open-meteo.com, beaconDB", "Data: open-meteo.com, beaconDB"));
+        lv_obj_set_style_text_align(credit, LV_TEXT_ALIGN_CENTER, 0);
+    } else {
+        lv_label_set_text(credit, T("Dữ liệu: open-meteo.com", "Data: open-meteo.com"));
+    }
 
     struct tm tm;
     localtime_r(&wx.fetched, &tm);
@@ -518,7 +720,22 @@ void show_weather()
 
 void set_city_label()
 {
-    lv_label_set_text_fmt(lv_obj_get_child(s_city_btn, 0), "%s  " LV_SYMBOL_DOWN, CITIES[s_city].name);
+    const bool here = s_city == CITY_HERE;
+    if (here) {
+        lv_label_set_text_fmt(lv_obj_get_child(s_city_btn, 0), LV_SYMBOL_GPS " %s  " LV_SYMBOL_DOWN,
+                              T("Vị trí hiện tại", "Current location"));
+    } else {
+        lv_label_set_text_fmt(lv_obj_get_child(s_city_btn, 0), "%s  " LV_SYMBOL_DOWN, CITIES[s_city].name);
+    }
+    /* the place name, small and grey under the button; the content moves down to make room */
+    const bool named = here && s_here.city[0];
+    if (named) {
+        lv_label_set_text_fmt(s_place, "%s%s%s", s_here.city, s_here.region[0] ? ", " : "", s_here.region);
+        lv_obj_remove_flag(s_place, LV_OBJ_FLAG_HIDDEN);
+    } else {
+        lv_obj_add_flag(s_place, LV_OBJ_FLAG_HIDDEN);
+    }
+    lv_obj_set_style_pad_top(s_content, named ? 96 : 76, 0);
 }
 
 void on_timer(lv_timer_t *)
@@ -527,18 +744,30 @@ void on_timer(lv_timer_t *)
         return;
     }
     const int f = s_fetch;
+    if (f == F_IDLE && s_wait_net && phone_net_online()) {
+        start_fetch();
+        return;
+    }
     if (f == F_DONE || f == F_FAILED) {
         s_fetch = F_IDLE;
+        if (f == F_DONE && s_new.city == CITY_HERE) {
+            phone_pref_set("wx_lat", s_here.lat);
+            phone_pref_set("wx_lon", s_here.lon);
+            phone_pref_set("wx_acc", s_here.accuracy * (s_here.by_wifi ? 1 : -1));
+        }
         if (f == F_DONE && s_new.city == s_city) {
             s_wx = s_new;
             s_have_wx = true;
+            set_city_label();       /* the place name of the current location may have changed */
             show_weather();
         } else if (f == F_DONE) {
             start_fetch();      /* the city changed while the request was running */
         } else if (s_have_wx) {
             lv_label_set_text(s_updated, T("Không cập nhật được", "Update failed"));
         } else {
-            show_message(T("Không tải được dữ liệu", "Could not load the weather"), true);
+            show_message(s_city == CITY_HERE && !s_here.valid
+                         ? T("Không xác định được vị trí", "Could not find the location")
+                         : T("Không tải được dữ liệu", "Could not load the weather"), true);
             lv_label_set_text(s_updated, "");
         }
     }
@@ -597,7 +826,6 @@ void build_ui()
     lv_obj_t *cl = lv_label_create(s_city_btn);
     lv_obj_set_style_text_font(cl, phone_font_by_size(24), 0);
     lv_obj_center(cl);
-    set_city_label();
 
     lv_obj_t *refresh = lv_button_create(root);
     lv_obj_remove_style_all(refresh);
@@ -631,6 +859,14 @@ void build_ui()
     phone_ui_scrollbar(s_content);
     lv_obj_move_background(s_content);
 
+    s_place = lv_label_create(root);
+    lv_obj_set_style_text_color(s_place, lv_color_hex(COLOR_SUB), 0);
+    lv_obj_set_style_text_font(s_place, phone_font_by_size(16), 0);
+    lv_obj_set_width(s_place, LV_PCT(70));
+    lv_label_set_long_mode(s_place, LV_LABEL_LONG_MODE_DOTS);
+    lv_obj_align(s_place, LV_ALIGN_TOP_LEFT, 30, 60);
+    set_city_label();
+
     /* city picker: covers the page */
     s_cities = lv_obj_create(root);
     lv_obj_remove_style_all(s_cities);
@@ -648,7 +884,8 @@ void build_ui()
     lv_obj_set_style_text_font(title, phone_font_by_size(24), 0);
     lv_obj_set_style_pad_bottom(title, 6, 0);
     lv_label_set_text(title, T("Chọn thành phố", "Choose a city"));
-    for (int i = 0; i < CITY_COUNT; i++) {
+    for (int k = 0; k <= CITY_COUNT; k++) {
+        const int i = k == 0 ? CITY_HERE : k - 1;       /* "Current location" first */
         lv_obj_t *b = lv_button_create(s_cities);
         lv_obj_remove_style_all(b);
         lv_obj_set_size(b, LV_PCT(100), 52);
@@ -659,7 +896,11 @@ void build_ui()
         lv_obj_set_style_bg_color(b, lv_color_hex(0x3A444E), LV_STATE_PRESSED);
         lv_obj_add_event_cb(b, on_city_pick, LV_EVENT_CLICKED, reinterpret_cast<void *>(static_cast<intptr_t>(i)));
         lv_obj_t *l = lv_label_create(b);
-        lv_label_set_text(l, CITIES[i].name);
+        if (i == CITY_HERE) {
+            lv_label_set_text_fmt(l, LV_SYMBOL_GPS "  %s", T("Vị trí hiện tại", "Current location"));
+        } else {
+            lv_label_set_text(l, CITIES[i].name);
+        }
         lv_obj_align(l, LV_ALIGN_LEFT_MID, 0, 0);
     }
 
@@ -711,8 +952,12 @@ PhoneWeather::~PhoneWeather()
 bool PhoneWeather::run()
 {
     s_city = phone_pref_get("wx_city", CITY_DEFAULT);
-    if (s_city < 0 || s_city >= CITY_COUNT) {
+    if (s_city < 0 || s_city > CITY_HERE) {
         s_city = CITY_DEFAULT;
+    }
+    if (!s_here.valid && phone_pref_get("wx_acc", 0) != 0) {        /* the last location found */
+        const int acc = phone_pref_get("wx_acc", 0);
+        s_here = {phone_pref_get("wx_lat", 0), phone_pref_get("wx_lon", 0), abs(acc), acc > 0, true};
     }
     build_ui();
     lv_timer_create(on_timer, 200, nullptr);
