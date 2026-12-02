@@ -1,5 +1,6 @@
 /*
- * Weather app: current conditions and a 7-day forecast for a city picked from a list, or for the
+ * Weather app: current conditions and a 7-day forecast for a city picked from a list (a text file on the
+ * card, phone_weather_cities.h; more are found by name with open-meteo geocoding), or for the
  * current location.
  *
  * Data comes from the open-meteo.com forecast API (HTTPS, no key). The current location comes from
@@ -8,8 +9,11 @@
  * from BigDataCloud's free reverse geocoding for client apps (no key). The request runs in a short
  * task that never touches the UI: it fills a result that the LVGL timer picks up.
  * The weather icons are drawn with plain LVGL objects, so there is no image or icon font.
+ * Behind the page a short loop of the sky in this weather plays when the card has it
+ * (phone_weather_bg.cpp); the cards are see-through then.
  */
 #include <atomic>
+#include <cctype>
 #include <cmath>
 #include <cstdio>
 #include <cstdlib>
@@ -36,6 +40,12 @@
 #include "phone_fonts.h"
 #include "phone_locale.h"
 #include "phone_net.h"
+#include "nvs.h"
+#include "phone_keyboard.h"
+#include "phone_paths.h"
+#include "phone_storage.h"
+#include "phone_weather_bg.h"
+#include "phone_weather_cities.h"
 #include "phone_app_weather.hpp"
 
 #define APP_NAME "Thời tiết"
@@ -63,32 +73,45 @@ constexpr uint32_t COLOR_MOON = 0xDCE3F0;
 constexpr uint32_t COLOR_CLOUD = 0xE8EDF3;
 constexpr uint32_t COLOR_CLOUD_DARK = 0x9AA5B1;
 constexpr uint32_t COLOR_RAIN = 0x4DA3FF;
+constexpr lv_opa_t CARD_OPA_ON_BG = 115;         // black cards over the moving background (45 %)
+constexpr uint32_t COLOR_SUB_ON_BG = 0xE2E8F0;   // grey text is lost on a bright sky: near white there
+constexpr lv_opa_t SUB_OPA_ON_BG = LV_OPA_80;
+constexpr int HEADER_GAP = 10;                  // between the city button, the status text and refresh
+constexpr int CITY_LABEL_MAX = 250;             // widest city name in the header button (the arrow is apart), px
 
-struct City {
-    const char *name;
-    const char *lat;        // as text: the request URL is built without float formatting
-    const char *lon;
+/* background loops, PHONE_SD_APPDATA "/weather/<kind>_<day|night>.mjpeg" (tools/weather_bg/gen.py) */
+const char *const BG_NAMES[] = {"clear", "partly", "cloudy", "fog", "rain", "storm", "snow"};
+/* without its loop on the card: a still gradient in the loop's own colours (mean of its top and bottom rows),
+   [kind][night][top, bottom], kinds in BG_NAMES order */
+const uint32_t BG_GRAD[][2][2] = {
+    {{0x4E7BB1, 0x405F7C}, {0x0E1A3A, 0x121F38}},
+    {{0x597494, 0x374D5F}, {0x132042, 0x14203A}},
+    {{0x697179, 0x383F41}, {0x2B3344, 0x1D2330}},
+    {{0x6A6F77, 0x4A4C4F}, {0x29313A, 0x343B42}},
+    {{0x656F7E, 0x4A515E}, {0x1E2633, 0x18202D}},
+    {{0x49525D, 0x30323C}, {0x19202A, 0x131923}},
+    {{0x6C767E, 0x454B50}, {0x26344A, 0x1B293B}},
 };
 
-const City CITIES[] = {
-    {"Hà Nội", "21.0285", "105.8542"},
-    {"TP. Hồ Chí Minh", "10.8231", "106.6297"},
-    {"Đà Nẵng", "16.0544", "108.2022"},
-    {"Hải Phòng", "20.8449", "106.6881"},
-    {"Cần Thơ", "10.0452", "105.7469"},
-    {"Huế", "16.4637", "107.5909"},
-    {"Nha Trang", "12.2388", "109.1967"},
-    {"Đà Lạt", "11.9404", "108.4583"},
-    {"Vũng Tàu", "10.4114", "107.1362"},
-    {"Quy Nhơn", "13.7830", "109.2197"},
-    {"Buôn Ma Thuột", "12.6667", "108.0500"},
-    {"Vinh", "18.6796", "105.6813"},
-    {"Hạ Long", "20.9712", "107.0448"},
-    {"Phú Quốc", "10.2899", "103.9840"},
+/* What is shown: the current location, or a city (phone_weather_cities.h). Kept by name and coordinates in
+   NVS ("weather" / "city": "@here" or "Name;lat;lon"), so editing the list does not change it. */
+struct Place {
+    bool here;
+    WxCity c;               // when not here
 };
-constexpr int CITY_COUNT = sizeof(CITIES) / sizeof(CITIES[0]);
-constexpr int CITY_DEFAULT = 1;
-constexpr int CITY_HERE = CITY_COUNT;       // "Current location", after the list in the preference
+constexpr int CITY_DEFAULT = 1;             // TP. Hồ Chí Minh in the built-in list
+constexpr int OLD_CITY_HERE = 14;           // "wx_city" before the list moved to the card: 0..13, 14 here
+constexpr const char *NVS_NS = "weather";
+
+bool same_place(const Place &a, const Place &b)
+{
+    return a.here == b.here && (a.here || (strcmp(a.c.lat, b.c.lat) == 0 && strcmp(a.c.lon, b.c.lon) == 0));
+}
+
+constexpr int SEARCH_MAX = 10;              // results of a city search
+constexpr uint32_t COLOR_DANGER = 0xD64545;
+constexpr uint32_t DELETE_ARMED_MS = 3000;  // a long press arms the delete; a tap within this deletes
+constexpr int NAV_STRIP_H = 36;             // the swipe-up strip at the bottom (see the guard in build_ui)
 
 constexpr int SCAN_MAX = 20;                // strongest networks sent to beaconDB
 constexpr int SCAN_WAIT_MS = 20000;         // a full scan of 2.4 and 5 GHz took 10 s on the board with the defaults
@@ -114,7 +137,7 @@ struct Day {
 };
 
 struct Weather {
-    int city;
+    Place place;
     int temp, feels, humidity, wind, code;
     bool is_day;
     int days;
@@ -127,16 +150,38 @@ enum Fetch { F_IDLE, F_BUSY, F_DONE, F_FAILED };
 lv_obj_t *s_root;
 lv_obj_t *s_city_btn;
 lv_obj_t *s_updated;
+char s_status[48];          // the status text, and a shorter one when it does not fit ("" none)
+char s_status_short[16];
 lv_obj_t *s_place;          // under the header: city and province of the current location
 lv_obj_t *s_content;
 lv_obj_t *s_cities;         // city picker page
-int s_city;
+lv_obj_t *s_bg;             // the moving background, behind everything
+lv_style_t s_card;          // the cards: solid, or see-through over the background
+lv_style_t s_sub;           // secondary text: grey, or near white over the background
+lv_obj_t *s_refresh;
+Place s_city;
 Weather s_wx;               // shown data
 bool s_have_wx;
 Weather s_new;              // written by the fetch task while F_BUSY
 std::atomic<int> s_fetch{F_IDLE};
-int s_fetch_city;
+Place s_fetch_city;
 bool s_wait_net;            // offline at the last try: fetch as soon as the network is up
+int s_del_idx = -1;         // the city whose delete is armed (long press), until s_del_until
+uint32_t s_del_until;
+
+/* city search (open-meteo geocoding): the search task fills the hits while S_BUSY */
+struct Hit {
+    WxCity c;
+    char where[96];         // province, country
+};
+lv_obj_t *s_search;         // search page, over the picker
+lv_obj_t *s_search_ta;
+lv_obj_t *s_search_kb;
+lv_obj_t *s_search_list;
+char s_query[64];
+Hit s_hits[SEARCH_MAX];
+int s_hit_count;
+std::atomic<int> s_searching{F_IDLE};
 
 Kind code_kind(int code)
 {
@@ -327,7 +372,7 @@ bool parse(const char *body, Weather &wx)
 /* Degrees x 10000 as text, without float formatting */
 void coord_text(int v, char *out, size_t len)
 {
-    snprintf(out, len, "%s%d.%04d", v < 0 ? "-" : "", abs(v) / 10000, abs(v) % 10000);
+    wx_coord_text(v, out, len);
 }
 
 /* Body of an HTTPS request into body (BODY_MAX), returns the HTTP status or -1 */
@@ -504,15 +549,15 @@ void fetch_task(void *)
     char *body = static_cast<char *>(malloc(BODY_MAX));
     bool ok = false;
     char lat[16], lon[16];
-    if (body && s_fetch_city == CITY_HERE) {
+    if (body && s_fetch_city.here) {
         locate(body);           /* on failure the last known location is used */
         coord_text(s_here.lat, lat, sizeof(lat));
         coord_text(s_here.lon, lon, sizeof(lon));
     } else {
-        strlcpy(lat, CITIES[s_fetch_city < CITY_COUNT ? s_fetch_city : CITY_DEFAULT].lat, sizeof(lat));
-        strlcpy(lon, CITIES[s_fetch_city < CITY_COUNT ? s_fetch_city : CITY_DEFAULT].lon, sizeof(lon));
+        strlcpy(lat, s_fetch_city.c.lat, sizeof(lat));
+        strlcpy(lon, s_fetch_city.c.lon, sizeof(lon));
     }
-    if (body && (s_fetch_city != CITY_HERE || s_here.valid)) {
+    if (body && (!s_fetch_city.here || s_here.valid)) {
         char url[384];
         snprintf(url, sizeof(url),
                  "https://api.open-meteo.com/v1/forecast?latitude=%s&longitude=%s"
@@ -521,7 +566,7 @@ void fetch_task(void *)
                  "&timezone=auto&forecast_days=%d", lat, lon, DAYS);
         const int status = http_request(url, nullptr, body);
         s_new = {};
-        s_new.city = s_fetch_city;
+        s_new.place = s_fetch_city;
         ok = status == 200 && parse(body, s_new);
         if (!ok) {
             ESP_LOGE(TAG, "bad answer: HTTP %d", status);
@@ -533,9 +578,152 @@ void fetch_task(void *)
     vTaskDelete(nullptr);
 }
 
+/* open-meteo returns "Ð" (U+00D0, Icelandic eth) in some Vietnamese names: the Vietnamese letter is U+0110 */
+void fix_d(char *s)
+{
+    auto *p = reinterpret_cast<uint8_t *>(s);
+    for (; *p; p++) {
+        if (p[0] == 0xC3 && (p[1] == 0x90 || p[1] == 0xB0)) {     /* Ð ð -> Đ đ */
+            p[1] = p[1] == 0x90 ? 0x90 : 0x91;
+            p[0] = 0xC4;
+            p++;
+        }
+    }
+}
+
+/* Cities named like s_query into s_hits (open-meteo geocoding, no key; finds names typed without accents) */
+void search_task(void *)
+{
+    char *body = static_cast<char *>(malloc(BODY_MAX));
+    char q[3 * sizeof(s_query)];
+    size_t n = 0;
+    for (const char *p = s_query; *p && n + 4 < sizeof(q); p++) {
+        const unsigned char ch = static_cast<unsigned char>(*p);
+        if (isalnum(ch) || ch == '-' || ch == '.') {
+            q[n++] = static_cast<char>(ch);
+        } else {
+            n += snprintf(q + n, sizeof(q) - n, "%%%02X", ch);
+        }
+    }
+    q[n] = '\0';
+    char url[320];
+    snprintf(url, sizeof(url), "https://geocoding-api.open-meteo.com/v1/search?name=%s&count=%d&language=%s&format=json",
+             q, SEARCH_MAX, phone_lang_get() == PHONE_LANG_VI ? "vi" : "en");
+    const int status = body ? http_request(url, nullptr, body) : -1;
+    cJSON *root = status == 200 ? cJSON_Parse(body) : nullptr;
+    const cJSON *results = cJSON_GetObjectItem(root, "results");
+    int count = 0;
+    const cJSON *r;
+    cJSON_ArrayForEach(r, results) {
+        if (count >= SEARCH_MAX) {
+            break;
+        }
+        const cJSON *name = cJSON_GetObjectItem(r, "name");
+        const cJSON *lat = cJSON_GetObjectItem(r, "latitude");
+        const cJSON *lon = cJSON_GetObjectItem(r, "longitude");
+        if (!cJSON_IsString(name) || !cJSON_IsNumber(lat) || !cJSON_IsNumber(lon)) {
+            continue;
+        }
+        Hit &h = s_hits[count];
+        h = {};
+        strlcpy(h.c.name, name->valuestring, sizeof(h.c.name));
+        fix_d(h.c.name);
+        coord_text(static_cast<int>(lround(lat->valuedouble * 10000)), h.c.lat, sizeof(h.c.lat));
+        coord_text(static_cast<int>(lround(lon->valuedouble * 10000)), h.c.lon, sizeof(h.c.lon));
+        const cJSON *admin = cJSON_GetObjectItem(r, "admin1");
+        const cJSON *country = cJSON_GetObjectItem(r, "country");
+        snprintf(h.where, sizeof(h.where), "%s%s%s", cJSON_IsString(admin) ? admin->valuestring : "",
+                 cJSON_IsString(admin) && cJSON_IsString(country) ? ", " : "",
+                 cJSON_IsString(country) ? country->valuestring : "");
+        fix_d(h.where);
+        count++;
+    }
+    const bool ok = root != nullptr;
+    if (!ok) {
+        ESP_LOGE(TAG, "city search failed: HTTP %d", status);
+    }
+    cJSON_Delete(root);
+    free(body);
+    s_hit_count = count;
+    s_searching = ok ? F_DONE : F_FAILED;
+    vTaskDelete(nullptr);
+}
+
+/* ---- the choice, kept in NVS ---- */
+
+void save_choice()
+{
+    nvs_handle_t h;
+    if (nvs_open(NVS_NS, NVS_READWRITE, &h) != ESP_OK) {
+        return;
+    }
+    char v[100];
+    if (s_city.here) {
+        strcpy(v, "@here");
+    } else {
+        snprintf(v, sizeof(v), "%s;%s;%s", s_city.c.name, s_city.c.lat, s_city.c.lon);
+    }
+    nvs_set_str(h, "city", v);
+    nvs_commit(h);
+    nvs_close(h);
+}
+
+void load_choice()
+{
+    s_city = {};
+    char v[100] = "";
+    size_t len = sizeof(v);
+    nvs_handle_t h;
+    bool found = false;
+    if (nvs_open(NVS_NS, NVS_READONLY, &h) == ESP_OK) {
+        found = nvs_get_str(h, "city", v, &len) == ESP_OK;
+        nvs_close(h);
+    }
+    int n = 0;
+    const WxCity *built_in = wx_cities_built_in(&n);
+    if (found && strcmp(v, "@here") == 0) {
+        s_city.here = true;
+    } else if (!found || !wx_city_parse(v, s_city.c)) {
+        /* before: the index in the built-in list, OLD_CITY_HERE for the current location */
+        const int old = phone_pref_get("wx_city", CITY_DEFAULT);
+        s_city.here = old == OLD_CITY_HERE;
+        s_city.c = built_in[old >= 0 && old < n ? old : CITY_DEFAULT];
+        save_choice();
+    }
+}
+
+/* The last location found, so a failed lookup uses it. Degrees x 10000 need 32 bits: phone_pref keeps a byte. */
+void save_here()
+{
+    nvs_handle_t h;
+    if (nvs_open(NVS_NS, NVS_READWRITE, &h) != ESP_OK) {
+        return;
+    }
+    nvs_set_i32(h, "here_lat", s_here.lat);
+    nvs_set_i32(h, "here_lon", s_here.lon);
+    nvs_set_i32(h, "here_acc", s_here.accuracy * (s_here.by_wifi ? 1 : -1));
+    nvs_commit(h);
+    nvs_close(h);
+}
+
+void load_here()
+{
+    nvs_handle_t h;
+    int32_t lat, lon, acc;
+    if (s_here.valid || nvs_open(NVS_NS, NVS_READONLY, &h) != ESP_OK) {
+        return;
+    }
+    if (nvs_get_i32(h, "here_lat", &lat) == ESP_OK && nvs_get_i32(h, "here_lon", &lon) == ESP_OK &&
+            nvs_get_i32(h, "here_acc", &acc) == ESP_OK && acc != 0) {
+        s_here = {static_cast<int>(lat), static_cast<int>(lon), abs(static_cast<int>(acc)), acc > 0, true};
+    }
+    nvs_close(h);
+}
+
 /* ---- UI ---- */
 
 void show_message(const char *text, bool with_retry);
+void set_status(const char *text, const char *short_text = "");
 
 void start_fetch()
 {
@@ -548,12 +736,12 @@ void start_fetch()
         if (!s_have_wx) {
             show_message(T("Chưa có Internet (Wi-Fi hoặc 4G)", "No Internet (Wi-Fi or 4G)"), true);
         }
-        lv_label_set_text(s_updated, T("Không có mạng", "Offline"));
+        set_status(T("Không có mạng", "Offline"));
         return;
     }
     s_fetch_city = s_city;
     s_fetch = F_BUSY;
-    lv_label_set_text(s_updated, T("Đang cập nhật...", "Updating..."));
+    set_status(T("Đang cập nhật...", "Updating..."));
     if (!s_have_wx) {
         show_message(T("Đang tải...", "Loading..."), false);
     }
@@ -571,7 +759,7 @@ void show_message(const char *text, bool with_retry)
 {
     lv_obj_clean(s_content);
     lv_obj_t *l = lv_label_create(s_content);
-    lv_obj_set_style_text_color(l, lv_color_hex(COLOR_SUB), 0);
+    lv_obj_add_style(l, &s_sub, 0);
     lv_obj_set_style_pad_top(l, 120, 0);
     lv_label_set_text(l, text);
     if (with_retry) {
@@ -601,6 +789,43 @@ int weekday(const char *date)
     return (y + y / 4 - y / 100 + y / 400 + t[(m - 1) % 12] + d) % 7;
 }
 
+void card_look(bool over_bg)
+{
+    lv_style_set_bg_color(&s_card, over_bg ? lv_color_black() : lv_color_hex(COLOR_CARD));
+    lv_style_set_bg_opa(&s_card, over_bg ? CARD_OPA_ON_BG : static_cast<lv_opa_t>(LV_OPA_COVER));
+    lv_obj_report_style_change(&s_card);
+    lv_style_set_text_color(&s_sub, lv_color_hex(over_bg ? COLOR_SUB_ON_BG : COLOR_SUB));
+    lv_style_set_text_opa(&s_sub, over_bg ? SUB_OPA_ON_BG : static_cast<lv_opa_t>(LV_OPA_COVER));
+    lv_obj_report_style_change(&s_sub);
+}
+
+/* The background of the shown weather: its loop, or a still gradient in its colours when the card does not
+   have the loop. The page behind (seen before there is any weather) stays the plain dark one. */
+void show_bg(const Weather &wx)
+{
+    const int kind = static_cast<int>(code_kind(wx.code));
+    char path[96];
+    snprintf(path, sizeof(path), PHONE_SD_APPDATA "/weather/%s_%s.mjpeg", BG_NAMES[kind],
+             wx.is_day ? "day" : "night");
+    if (!phone_weather_bg_play(s_bg, path)) {
+        phone_weather_bg_stop();
+    }
+    const uint32_t *grad = BG_GRAD[kind][wx.is_day ? 0 : 1];
+    lv_obj_set_style_bg_color(s_root, lv_color_hex(grad[0]), 0);
+    lv_obj_set_style_bg_grad_color(s_root, lv_color_hex(grad[1]), 0);
+    lv_obj_set_style_bg_grad_dir(s_root, LV_GRAD_DIR_VER, 0);
+    card_look(true);
+}
+
+/* No weather shown yet (another city is loading): the plain dark page, as when the app opens */
+void plain_bg()
+{
+    phone_weather_bg_stop();
+    lv_obj_set_style_bg_color(s_root, lv_color_hex(COLOR_BG), 0);
+    lv_obj_set_style_bg_grad_dir(s_root, LV_GRAD_DIR_NONE, 0);
+    card_look(false);
+}
+
 lv_obj_t *stat(lv_obj_t *parent, const char *title, const char *value)
 {
     lv_obj_t *box = lv_obj_create(parent);
@@ -611,7 +836,7 @@ lv_obj_t *stat(lv_obj_t *parent, const char *title, const char *value)
     lv_obj_set_flex_align(box, LV_FLEX_ALIGN_START, LV_FLEX_ALIGN_CENTER, LV_FLEX_ALIGN_CENTER);
     lv_obj_set_style_pad_row(box, 2, 0);
     lv_obj_t *t = lv_label_create(box);
-    lv_obj_set_style_text_color(t, lv_color_hex(COLOR_SUB), 0);
+    lv_obj_add_style(t, &s_sub, 0);
     lv_obj_set_style_text_font(t, phone_font_by_size(16), 0);
     lv_label_set_text(t, title);
     lv_obj_t *v = lv_label_create(box);
@@ -625,6 +850,7 @@ void show_weather()
     static const char *const days_en[] = {"Sun", "Mon", "Tue", "Wed", "Thu", "Fri", "Sat"};
     const Weather &wx = s_wx;
     lv_obj_clean(s_content);
+    show_bg(wx);
 
     /* now: icon, temperature, description */
     lv_obj_t *now = lv_obj_create(s_content);
@@ -649,8 +875,7 @@ void show_weather()
     lv_obj_t *stats = lv_obj_create(s_content);
     lv_obj_remove_style_all(stats);
     lv_obj_set_size(stats, LV_PCT(100), LV_SIZE_CONTENT);
-    lv_obj_set_style_bg_opa(stats, LV_OPA_COVER, 0);
-    lv_obj_set_style_bg_color(stats, lv_color_hex(COLOR_CARD), 0);
+    lv_obj_add_style(stats, &s_card, 0);
     lv_obj_set_style_radius(stats, 16, 0);
     lv_obj_set_style_pad_ver(stats, 12, 0);
     lv_obj_set_flex_flow(stats, LV_FLEX_FLOW_ROW);
@@ -666,8 +891,7 @@ void show_weather()
     lv_obj_t *list = lv_obj_create(s_content);
     lv_obj_remove_style_all(list);
     lv_obj_set_size(list, LV_PCT(100), LV_SIZE_CONTENT);
-    lv_obj_set_style_bg_opa(list, LV_OPA_COVER, 0);
-    lv_obj_set_style_bg_color(list, lv_color_hex(COLOR_CARD), 0);
+    lv_obj_add_style(list, &s_card, 0);
     lv_obj_set_style_radius(list, 16, 0);
     lv_obj_set_style_pad_hor(list, 16, 0);
     lv_obj_set_style_pad_ver(list, 6, 0);
@@ -685,7 +909,11 @@ void show_weather()
         lv_obj_align(name, LV_ALIGN_LEFT_MID, 0, 0);
         lv_obj_align(make_icon(row, code_kind(d.code), true, 40), LV_ALIGN_LEFT_MID, 118, 0);
         lv_obj_t *rain = lv_label_create(row);
-        lv_obj_set_style_text_color(rain, lv_color_hex(d.rain >= 50 ? COLOR_RAIN : COLOR_SUB), 0);
+        if (d.rain >= 50) {
+            lv_obj_set_style_text_color(rain, lv_color_hex(COLOR_RAIN), 0);
+        } else {
+            lv_obj_add_style(rain, &s_sub, 0);
+        }
         lv_obj_set_style_text_font(rain, phone_font_by_size(18), 0);
         lv_label_set_text_fmt(rain, "%d%%", d.rain);
         lv_obj_align(rain, LV_ALIGN_LEFT_MID, 190, 0);
@@ -695,9 +923,9 @@ void show_weather()
     }
 
     lv_obj_t *credit = lv_label_create(s_content);
-    lv_obj_set_style_text_color(credit, lv_color_hex(COLOR_SUB), 0);
+    lv_obj_add_style(credit, &s_sub, 0);
     lv_obj_set_style_text_font(credit, phone_font_by_size(14), 0);
-    if (wx.city == CITY_HERE) {
+    if (wx.place.here) {
         char acc[16];
         if (s_here.accuracy >= 1000) {
             snprintf(acc, sizeof(acc), "%d km", (s_here.accuracy + 500) / 1000);
@@ -715,18 +943,48 @@ void show_weather()
 
     struct tm tm;
     localtime_r(&wx.fetched, &tm);
-    lv_label_set_text_fmt(s_updated, "%s %02d:%02d", T("Cập nhật", "Updated"), tm.tm_hour, tm.tm_min);
+    char full[48], hhmm[8];
+    snprintf(hhmm, sizeof(hhmm), "%02d:%02d", tm.tm_hour, tm.tm_min);
+    snprintf(full, sizeof(full), "%s %s", T("Cập nhật", "Updated"), hhmm);
+    set_status(full, hhmm);
+}
+
+/* The status text ("Updated 08:46", "Update failed") takes the room left between the city button and
+ * refresh; a long text ends in dots instead of running under the button */
+void fit_status()
+{
+    lv_obj_update_layout(s_root);
+    const int left = lv_obj_get_x(s_city_btn) + lv_obj_get_width(s_city_btn) + HEADER_GAP;
+    const int right = lv_obj_get_x(s_refresh) - HEADER_GAP;
+    const int room = LV_MAX(right - left, 0);
+    lv_obj_set_width(s_updated, room);
+    lv_obj_align(s_updated, LV_ALIGN_TOP_LEFT, left, 24);
+    /* "Updated 08:46" becomes "08:46" when it does not fit; other texts end in dots */
+    lv_point_t size;
+    lv_text_get_size(&size, s_status, phone_font_by_size(16), 0, 0, LV_COORD_MAX, LV_TEXT_FLAG_NONE);
+    lv_label_set_text(s_updated, size.x > room && s_status_short[0] ? s_status_short : s_status);
+}
+
+void set_status(const char *text, const char *short_text)
+{
+    strlcpy(s_status, text, sizeof(s_status));
+    strlcpy(s_status_short, short_text, sizeof(s_status_short));
+    fit_status();
 }
 
 void set_city_label()
 {
-    const bool here = s_city == CITY_HERE;
+    const bool here = s_city.here;
+    lv_obj_t *cl = lv_obj_get_child(s_city_btn, 0);
     if (here) {
-        lv_label_set_text_fmt(lv_obj_get_child(s_city_btn, 0), LV_SYMBOL_GPS " %s  " LV_SYMBOL_DOWN,
-                              T("Vị trí hiện tại", "Current location"));
+        lv_label_set_text_fmt(cl, LV_SYMBOL_GPS " %s", T("Vị trí hiện tại", "Current location"));
     } else {
-        lv_label_set_text_fmt(lv_obj_get_child(s_city_btn, 0), "%s  " LV_SYMBOL_DOWN, CITIES[s_city].name);
+        lv_label_set_text(cl, s_city.c.name);
     }
+    /* one line: a name wider than CITY_LABEL_MAX ends in dots (they need a set width) */
+    lv_point_t size;
+    lv_text_get_size(&size, lv_label_get_text(cl), phone_font_by_size(24), 0, 0, LV_COORD_MAX, LV_TEXT_FLAG_NONE);
+    lv_obj_set_width(cl, LV_MIN(size.x + 1, CITY_LABEL_MAX));
     /* the place name, small and grey under the button; the content moves down to make room */
     const bool named = here && s_here.city[0];
     if (named) {
@@ -736,12 +994,28 @@ void set_city_label()
         lv_obj_add_flag(s_place, LV_OBJ_FLAG_HIDDEN);
     }
     lv_obj_set_style_pad_top(s_content, named ? 96 : 76, 0);
+    fit_status();
 }
+
+void fill_cities();
+void show_hits();
 
 void on_timer(lv_timer_t *)
 {
     if (!s_root) {
         return;
+    }
+    /* the background plays only while the page is seen */
+    phone_weather_bg_set_visible(lv_obj_get_screen(s_root) == lv_screen_active() &&
+                                 lv_obj_has_flag(s_cities, LV_OBJ_FLAG_HIDDEN));
+    if (s_del_idx >= 0 && static_cast<int32_t>(lv_tick_get() - s_del_until) >= 0) {
+        s_del_idx = -1;                     /* the armed delete ran out */
+        fill_cities();
+    }
+    const int sf = s_searching;
+    if (sf == F_DONE || sf == F_FAILED) {
+        s_searching = F_IDLE;
+        show_hits();
     }
     const int f = s_fetch;
     if (f == F_IDLE && s_wait_net && phone_net_online()) {
@@ -750,12 +1024,10 @@ void on_timer(lv_timer_t *)
     }
     if (f == F_DONE || f == F_FAILED) {
         s_fetch = F_IDLE;
-        if (f == F_DONE && s_new.city == CITY_HERE) {
-            phone_pref_set("wx_lat", s_here.lat);
-            phone_pref_set("wx_lon", s_here.lon);
-            phone_pref_set("wx_acc", s_here.accuracy * (s_here.by_wifi ? 1 : -1));
+        if (f == F_DONE && s_new.place.here) {
+            save_here();
         }
-        if (f == F_DONE && s_new.city == s_city) {
+        if (f == F_DONE && same_place(s_new.place, s_city)) {
             s_wx = s_new;
             s_have_wx = true;
             set_city_label();       /* the place name of the current location may have changed */
@@ -763,33 +1035,332 @@ void on_timer(lv_timer_t *)
         } else if (f == F_DONE) {
             start_fetch();      /* the city changed while the request was running */
         } else if (s_have_wx) {
-            lv_label_set_text(s_updated, T("Không cập nhật được", "Update failed"));
+            set_status(T("Lỗi cập nhật", "Update failed"));
         } else {
-            show_message(s_city == CITY_HERE && !s_here.valid
+            show_message(s_city.here && !s_here.valid
                          ? T("Không xác định được vị trí", "Could not find the location")
                          : T("Không tải được dữ liệu", "Could not load the weather"), true);
-            lv_label_set_text(s_updated, "");
+            set_status("");
         }
     }
 }
 
-void on_city_pick(lv_event_t *e)
+/* Show this place: kept as the choice, fetched again */
+void choose(const Place &p)
 {
-    const int idx = static_cast<int>(reinterpret_cast<intptr_t>(lv_event_get_user_data(e)));
+    lv_obj_add_flag(s_search, LV_OBJ_FLAG_HIDDEN);
     lv_obj_add_flag(s_cities, LV_OBJ_FLAG_HIDDEN);
-    if (idx == s_city) {
+    if (same_place(p, s_city)) {
         return;
     }
-    s_city = idx;
-    phone_pref_set("wx_city", idx);
+    s_city = p;
+    save_choice();
     set_city_label();
     s_have_wx = false;
+    plain_bg();                             /* not the sky of the city before */
     start_fetch();
+}
+
+constexpr intptr_t ROW_HERE = -1;           // user data of the "Current location" row (else: the list index)
+
+/* The rows are made again after the event that asked for it: not while one of them is in its own handler */
+void fill_cities_later()
+{
+    lv_async_call([](void *) {
+        if (s_cities) {
+            fill_cities();
+        }
+    }, nullptr);
+}
+
+/* A tap chooses the city, or deletes it when its delete is armed; a long press arms the delete */
+void on_city_row(lv_event_t *e)
+{
+    const int idx = static_cast<int>(reinterpret_cast<intptr_t>(lv_event_get_user_data(e)));
+    const bool armed = s_del_idx >= 0 && static_cast<int32_t>(lv_tick_get() - s_del_until) < 0;
+    if (lv_event_get_code(e) == LV_EVENT_LONG_PRESSED) {
+        if (idx != ROW_HERE) {
+            s_del_idx = idx;
+            s_del_until = lv_tick_get() + DELETE_ARMED_MS;
+            fill_cities_later();
+        }
+        return;
+    }
+    if (armed && idx == s_del_idx) {
+        s_del_idx = -1;
+        if (!wx_cities_remove(idx)) {
+            lv_label_set_text(lv_obj_get_child(s_cities, 0), T("Không ghi được thẻ nhớ", "Cannot write the card"));
+            return;
+        }
+        fill_cities_later();
+        return;
+    }
+    if (s_del_idx >= 0) {                   /* another row: the armed delete is dropped */
+        s_del_idx = -1;
+        fill_cities_later();
+    }
+    Place p = {};
+    p.here = idx == ROW_HERE;
+    if (!p.here) {
+        p.c = wx_city_at(idx);
+    }
+    choose(p);
+}
+
+void on_search_open(lv_event_t *);
+
+lv_obj_t *list_button(lv_obj_t *parent, uint32_t color)
+{
+    lv_obj_t *b = lv_button_create(parent);
+    lv_obj_remove_style_all(b);
+    lv_obj_set_size(b, LV_PCT(100), 52);
+    lv_obj_set_style_radius(b, 14, 0);
+    lv_obj_set_style_pad_hor(b, 16, 0);
+    lv_obj_set_style_bg_opa(b, LV_OPA_COVER, 0);
+    lv_obj_set_style_bg_color(b, lv_color_hex(color), 0);
+    lv_obj_set_style_bg_color(b, lv_color_hex(0x3A444E), LV_STATE_PRESSED);
+    return b;
+}
+
+lv_obj_t *list_label(lv_obj_t *button, const char *text)
+{
+    lv_obj_t *l = lv_label_create(button);
+    lv_obj_set_width(l, LV_PCT(100));
+    lv_label_set_long_mode(l, LV_LABEL_LONG_MODE_DOTS);
+    lv_label_set_text(l, text);
+    lv_obj_align(l, LV_ALIGN_LEFT_MID, 0, 0);
+    return l;
+}
+
+/* The picker, made again from the list: title, search, current location, the cities */
+void fill_cities()
+{
+    const int32_t y = lv_obj_get_scroll_y(s_cities);
+    lv_obj_clean(s_cities);
+    lv_obj_t *title = lv_label_create(s_cities);
+    lv_obj_set_style_text_font(title, phone_font_by_size(24), 0);
+    lv_obj_set_style_pad_bottom(title, 6, 0);
+    lv_label_set_text(title, T("Chọn thành phố", "Choose a city"));
+
+    lv_obj_t *find = list_button(s_cities, COLOR_CARD);
+    lv_obj_set_style_border_width(find, 1, 0);
+    lv_obj_set_style_border_color(find, lv_color_hex(COLOR_ACCENT), 0);
+    lv_obj_add_event_cb(find, on_search_open, LV_EVENT_CLICKED, nullptr);
+    lv_obj_t *fl = list_label(find, "");
+    lv_label_set_text_fmt(fl, LV_SYMBOL_PLUS "  %s", T("Tìm thành phố", "Find a city"));
+    lv_obj_set_style_text_color(fl, lv_color_hex(0x8DBBFF), 0);
+
+    for (int k = -1; k < wx_cities_count(); k++) {
+        const bool here = k < 0;
+        const bool chosen = here ? s_city.here : !s_city.here && strcmp(wx_city_at(k).lat, s_city.c.lat) == 0 &&
+                            strcmp(wx_city_at(k).lon, s_city.c.lon) == 0;
+        const bool armed = k >= 0 && k == s_del_idx;
+        lv_obj_t *b = list_button(s_cities, armed ? COLOR_DANGER : chosen ? COLOR_ACCENT : COLOR_CARD);
+        void *user = reinterpret_cast<void *>(here ? ROW_HERE : static_cast<intptr_t>(k));
+        lv_obj_add_event_cb(b, on_city_row, LV_EVENT_SHORT_CLICKED, user);
+        lv_obj_add_event_cb(b, on_city_row, LV_EVENT_LONG_PRESSED, user);
+        lv_obj_t *l = list_label(b, "");
+        if (here) {
+            lv_label_set_text_fmt(l, LV_SYMBOL_GPS "  %s", T("Vị trí hiện tại", "Current location"));
+        } else if (armed) {
+            lv_label_set_text_fmt(l, LV_SYMBOL_TRASH "  %s: %s", T("Chạm để xóa", "Tap to delete"), wx_city_at(k).name);
+        } else {
+            lv_label_set_text(l, wx_city_at(k).name);
+        }
+    }
+    lv_obj_update_layout(s_cities);
+    lv_obj_scroll_to_y(s_cities, y, LV_ANIM_OFF);
 }
 
 void on_city_open(lv_event_t *)
 {
+    s_del_idx = -1;
+    fill_cities();
+    lv_obj_scroll_to_y(s_cities, 0, LV_ANIM_OFF);
     lv_obj_remove_flag(s_cities, LV_OBJ_FLAG_HIDDEN);
+}
+
+/* ---- city search page ---- */
+
+void search_note(const char *text)
+{
+    lv_obj_clean(s_search_list);
+    lv_obj_t *l = lv_label_create(s_search_list);
+    lv_obj_set_width(l, LV_PCT(100));
+    lv_obj_set_style_text_color(l, lv_color_hex(COLOR_SUB), 0);
+    lv_obj_set_style_text_align(l, LV_TEXT_ALIGN_CENTER, 0);
+    lv_obj_set_style_pad_top(l, 40, 0);
+    lv_label_set_long_mode(l, LV_LABEL_LONG_MODE_WRAP);
+    lv_label_set_text(l, text);
+}
+
+void show_keyboard(bool on)
+{
+    if (on) {
+        phone_keyboard_reset(s_search_kb);
+        lv_obj_remove_flag(s_search_kb, LV_OBJ_FLAG_HIDDEN);
+        lv_obj_add_state(s_search_ta, LV_STATE_FOCUSED);
+    } else {
+        lv_obj_add_flag(s_search_kb, LV_OBJ_FLAG_HIDDEN);
+        lv_obj_remove_state(s_search_ta, LV_STATE_FOCUSED);
+    }
+    /* the results end above the keyboard while it is shown */
+    lv_obj_update_layout(s_search);
+    const int top = lv_obj_get_y(s_search_list);
+    const int bottom = on ? lv_obj_get_y(s_search_kb) : lv_obj_get_height(s_search) - NAV_STRIP_H;
+    lv_obj_set_height(s_search_list, LV_MAX(bottom - top - 8, 40));
+}
+
+void on_hit(lv_event_t *e)
+{
+    const int i = static_cast<int>(reinterpret_cast<intptr_t>(lv_event_get_user_data(e)));
+    if (s_searching == F_BUSY || i < 0 || i >= s_hit_count) {
+        return;
+    }
+    Place p = {};
+    p.c = s_hits[i].c;
+    if (wx_cities_find(p.c.lat, p.c.lon) < 0 && !wx_cities_add(p.c)) {
+        ESP_LOGW(TAG, "the city is shown but not kept: no card");
+    }
+    choose(p);
+}
+
+void show_hits()
+{
+    if (s_searching != F_IDLE) {
+        return;
+    }
+    lv_obj_clean(s_search_list);
+    if (s_hit_count == 0) {
+        search_note(T("Không tìm thấy. Thử tên khác, gõ không dấu cũng được.",
+                      "Nothing found. Try another name."));
+        return;
+    }
+    for (int i = 0; i < s_hit_count; i++) {
+        lv_obj_t *b = list_button(s_search_list, COLOR_CARD);
+        lv_obj_set_height(b, 64);
+        lv_obj_set_style_pad_ver(b, 8, 0);
+        lv_obj_add_event_cb(b, on_hit, LV_EVENT_CLICKED, reinterpret_cast<void *>(static_cast<intptr_t>(i)));
+        lv_obj_t *n = list_label(b, s_hits[i].c.name);
+        lv_obj_align(n, LV_ALIGN_TOP_LEFT, 0, 0);
+        lv_obj_t *w = list_label(b, s_hits[i].where);
+        lv_obj_set_style_text_font(w, phone_font_by_size(16), 0);
+        lv_obj_set_style_text_color(w, lv_color_hex(COLOR_SUB), 0);
+        lv_obj_align(w, LV_ALIGN_BOTTOM_LEFT, 0, 0);
+    }
+}
+
+void start_search()
+{
+    const char *text = lv_textarea_get_text(s_search_ta);
+    while (*text == ' ') {
+        text++;
+    }
+    if (!*text || s_searching == F_BUSY) {
+        return;
+    }
+    show_keyboard(false);
+    if (!phone_net_online()) {
+        search_note(T("Chưa có Internet (Wi-Fi hoặc 4G)", "No Internet (Wi-Fi or 4G)"));
+        return;
+    }
+    strlcpy(s_query, text, sizeof(s_query));
+    s_hit_count = 0;
+    s_searching = F_BUSY;
+    search_note(T("Đang tìm...", "Searching..."));
+    if (xTaskCreate(search_task, "phone_wx_find", 8192, nullptr, 3, nullptr) != pdPASS) {
+        s_searching = F_IDLE;
+        search_note(T("Không tìm được", "Search failed"));
+    }
+}
+
+void on_search_ready(lv_event_t *)
+{
+    start_search();
+}
+
+void on_search_cancel(lv_event_t *)
+{
+    show_keyboard(false);
+}
+
+void on_search_ta(lv_event_t *)
+{
+    show_keyboard(true);
+}
+
+void close_search()
+{
+    lv_obj_add_flag(s_search, LV_OBJ_FLAG_HIDDEN);
+}
+
+void on_search_back(lv_event_t *)
+{
+    close_search();
+}
+
+void on_search_open(lv_event_t *)
+{
+    s_del_idx = -1;
+    lv_textarea_set_text(s_search_ta, "");
+    search_note(wx_cities_from_card() || phone_storage_get(nullptr, nullptr) == PHONE_STORAGE_MOUNTED
+                ? T("Gõ tên thành phố, không dấu cũng được, rồi bấm OK", "Type the name of a city, then OK")
+                : T("Gõ tên thành phố rồi bấm OK.\nKhông có thẻ nhớ: thành phố tìm được không lưu vào danh sách.",
+                    "Type the name of a city, then OK.\nNo memory card: a city found is not kept in the list."));
+    lv_obj_remove_flag(s_search, LV_OBJ_FLAG_HIDDEN);
+    show_keyboard(true);
+}
+
+void build_search(lv_obj_t *root)
+{
+    s_search = lv_obj_create(root);
+    lv_obj_add_event_cb(s_search, [](lv_event_t *) {
+        s_search = nullptr;
+    }, LV_EVENT_DELETE, nullptr);
+    lv_obj_remove_style_all(s_search);
+    lv_obj_set_size(s_search, LV_PCT(100), LV_PCT(100));
+    lv_obj_set_style_bg_opa(s_search, LV_OPA_COVER, 0);
+    lv_obj_set_style_bg_color(s_search, lv_color_hex(COLOR_BG), 0);
+    lv_obj_remove_flag(s_search, LV_OBJ_FLAG_SCROLLABLE);
+    lv_obj_add_flag(s_search, LV_OBJ_FLAG_HIDDEN);
+
+    lv_obj_t *back = lv_button_create(s_search);
+    lv_obj_remove_style_all(back);
+    lv_obj_set_size(back, 48, 48);
+    lv_obj_set_style_radius(back, 24, 0);
+    lv_obj_set_style_bg_opa(back, LV_OPA_COVER, 0);
+    lv_obj_set_style_bg_color(back, lv_color_hex(COLOR_CARD), 0);
+    lv_obj_set_style_bg_color(back, lv_color_hex(0x3A444E), LV_STATE_PRESSED);
+    lv_obj_align(back, LV_ALIGN_TOP_LEFT, 16, 12);
+    lv_obj_add_event_cb(back, on_search_back, LV_EVENT_CLICKED, nullptr);
+    lv_obj_t *bl = lv_label_create(back);
+    lv_label_set_text(bl, LV_SYMBOL_LEFT);
+    lv_obj_center(bl);
+
+    s_search_ta = lv_textarea_create(s_search);
+    lv_textarea_set_one_line(s_search_ta, true);
+    lv_textarea_set_max_length(s_search_ta, sizeof(s_query) - 1);
+    lv_textarea_set_placeholder_text(s_search_ta, T("Tên thành phố", "City name"));
+    lv_obj_set_width(s_search_ta, 480 - 16 - 48 - 12 - 16);
+    lv_obj_align(s_search_ta, LV_ALIGN_TOP_LEFT, 16 + 48 + 12, 10);
+    lv_obj_add_event_cb(s_search_ta, on_search_ta, LV_EVENT_CLICKED, nullptr);
+
+    s_search_list = lv_obj_create(s_search);
+    lv_obj_remove_style_all(s_search_list);
+    lv_obj_set_width(s_search_list, LV_PCT(100));
+    lv_obj_set_style_pad_hor(s_search_list, 16, 0);
+    lv_obj_set_style_pad_row(s_search_list, 8, 0);
+    lv_obj_set_flex_flow(s_search_list, LV_FLEX_FLOW_COLUMN);
+    lv_obj_set_scroll_dir(s_search_list, LV_DIR_VER);
+    phone_ui_scrollbar(s_search_list);
+    lv_obj_align(s_search_list, LV_ALIGN_TOP_LEFT, 0, 76);
+
+    s_search_kb = phone_keyboard_create(s_search, s_search_ta);
+    lv_obj_set_size(s_search_kb, LV_PCT(100), 300);
+    lv_obj_align(s_search_kb, LV_ALIGN_BOTTOM_MID, 0, -NAV_STRIP_H);    /* above the touch guard */
+    lv_obj_add_event_cb(s_search_kb, on_search_ready, LV_EVENT_READY, nullptr);
+    lv_obj_add_event_cb(s_search_kb, on_search_cancel, LV_EVENT_CANCEL, nullptr);
+    lv_obj_add_flag(s_search_kb, LV_OBJ_FLAG_HIDDEN);
 }
 
 void on_refresh(lv_event_t *)
@@ -812,27 +1383,52 @@ void build_ui()
         s_root = nullptr;
     }, LV_EVENT_DELETE, nullptr);
 
+    static bool style_ready;
+    if (!style_ready) {
+        lv_style_init(&s_card);
+        lv_style_init(&s_sub);
+        style_ready = true;
+    }
+    card_look(false);
+    /* the moving background: an image at the back of the page; its player stops with it */
+    s_bg = lv_image_create(root);
+    lv_obj_set_pos(s_bg, 0, 0);
+    lv_obj_remove_flag(s_bg, LV_OBJ_FLAG_CLICKABLE);
+    lv_obj_add_event_cb(s_bg, [](lv_event_t *) {
+        phone_weather_bg_stop();
+        s_bg = nullptr;
+    }, LV_EVENT_DELETE, nullptr);
+
     /* header: city (opens the picker), last update, refresh */
     s_city_btn = lv_button_create(root);
     lv_obj_remove_style_all(s_city_btn);
     lv_obj_set_size(s_city_btn, LV_SIZE_CONTENT, 44);
     lv_obj_set_style_pad_hor(s_city_btn, 14, 0);
     lv_obj_set_style_radius(s_city_btn, 22, 0);
-    lv_obj_set_style_bg_opa(s_city_btn, LV_OPA_COVER, 0);
-    lv_obj_set_style_bg_color(s_city_btn, lv_color_hex(COLOR_CARD), 0);
+    lv_obj_add_style(s_city_btn, &s_card, 0);
+    lv_obj_set_style_bg_opa(s_city_btn, LV_OPA_COVER, LV_STATE_PRESSED);
     lv_obj_set_style_bg_color(s_city_btn, lv_color_hex(0x3A444E), LV_STATE_PRESSED);
     lv_obj_align(s_city_btn, LV_ALIGN_TOP_LEFT, 16, 12);
     lv_obj_add_event_cb(s_city_btn, on_city_open, LV_EVENT_CLICKED, nullptr);
+    /* the name, then the arrow apart: a long name ends in dots and the arrow stays */
+    lv_obj_set_flex_flow(s_city_btn, LV_FLEX_FLOW_ROW);
+    lv_obj_set_flex_align(s_city_btn, LV_FLEX_ALIGN_START, LV_FLEX_ALIGN_CENTER, LV_FLEX_ALIGN_CENTER);
+    lv_obj_set_style_pad_column(s_city_btn, 10, 0);
     lv_obj_t *cl = lv_label_create(s_city_btn);
     lv_obj_set_style_text_font(cl, phone_font_by_size(24), 0);
-    lv_obj_center(cl);
+    lv_label_set_long_mode(cl, LV_LABEL_LONG_MODE_DOTS);   /* width: see set_city_label */
+    lv_obj_set_height(cl, lv_font_get_line_height(phone_font_by_size(24)));       /* one line: dots */
+    lv_obj_t *arrow = lv_label_create(s_city_btn);
+    lv_obj_set_style_text_font(arrow, phone_font_by_size(24), 0);
+    lv_label_set_text(arrow, LV_SYMBOL_DOWN);
 
     lv_obj_t *refresh = lv_button_create(root);
+    s_refresh = refresh;
     lv_obj_remove_style_all(refresh);
     lv_obj_set_size(refresh, 44, 44);
     lv_obj_set_style_radius(refresh, 22, 0);
-    lv_obj_set_style_bg_opa(refresh, LV_OPA_COVER, 0);
-    lv_obj_set_style_bg_color(refresh, lv_color_hex(COLOR_CARD), 0);
+    lv_obj_add_style(refresh, &s_card, 0);
+    lv_obj_set_style_bg_opa(refresh, LV_OPA_COVER, LV_STATE_PRESSED);
     lv_obj_set_style_bg_color(refresh, lv_color_hex(0x3A444E), LV_STATE_PRESSED);
     lv_obj_align(refresh, LV_ALIGN_TOP_RIGHT, -16, 12);
     lv_obj_add_event_cb(refresh, on_refresh, LV_EVENT_CLICKED, nullptr);
@@ -841,10 +1437,13 @@ void build_ui()
     lv_obj_center(rl);
 
     s_updated = lv_label_create(root);
-    lv_obj_set_style_text_color(s_updated, lv_color_hex(COLOR_SUB), 0);
+    lv_obj_add_style(s_updated, &s_sub, 0);
+    lv_obj_set_style_text_align(s_updated, LV_TEXT_ALIGN_RIGHT, 0);
+    lv_label_set_long_mode(s_updated, LV_LABEL_LONG_MODE_DOTS);
     lv_obj_set_style_text_font(s_updated, phone_font_by_size(16), 0);
-    lv_obj_align(s_updated, LV_ALIGN_TOP_RIGHT, -72, 24);
+    lv_obj_set_height(s_updated, lv_font_get_line_height(phone_font_by_size(16)));      /* one line: dots */
     lv_label_set_text(s_updated, "");
+    s_status[0] = s_status_short[0] = '\0';
 
     s_content = lv_obj_create(root);
     lv_obj_remove_style_all(s_content);
@@ -860,7 +1459,7 @@ void build_ui()
     lv_obj_move_background(s_content);
 
     s_place = lv_label_create(root);
-    lv_obj_set_style_text_color(s_place, lv_color_hex(COLOR_SUB), 0);
+    lv_obj_add_style(s_place, &s_sub, 0);
     lv_obj_set_style_text_font(s_place, phone_font_by_size(16), 0);
     lv_obj_set_width(s_place, LV_PCT(70));
     lv_label_set_long_mode(s_place, LV_LABEL_LONG_MODE_DOTS);
@@ -869,6 +1468,9 @@ void build_ui()
 
     /* city picker: covers the page */
     s_cities = lv_obj_create(root);
+    lv_obj_add_event_cb(s_cities, [](lv_event_t *) {
+        s_cities = nullptr;                 /* for a refill still queued when the app closes */
+    }, LV_EVENT_DELETE, nullptr);
     lv_obj_remove_style_all(s_cities);
     lv_obj_set_size(s_cities, LV_PCT(100), LV_PCT(100));
     lv_obj_set_style_bg_opa(s_cities, LV_OPA_COVER, 0);
@@ -880,29 +1482,7 @@ void build_ui()
     lv_obj_set_scroll_dir(s_cities, LV_DIR_VER);
     phone_ui_scrollbar(s_cities);
     lv_obj_add_flag(s_cities, LV_OBJ_FLAG_HIDDEN);
-    lv_obj_t *title = lv_label_create(s_cities);
-    lv_obj_set_style_text_font(title, phone_font_by_size(24), 0);
-    lv_obj_set_style_pad_bottom(title, 6, 0);
-    lv_label_set_text(title, T("Chọn thành phố", "Choose a city"));
-    for (int k = 0; k <= CITY_COUNT; k++) {
-        const int i = k == 0 ? CITY_HERE : k - 1;       /* "Current location" first */
-        lv_obj_t *b = lv_button_create(s_cities);
-        lv_obj_remove_style_all(b);
-        lv_obj_set_size(b, LV_PCT(100), 52);
-        lv_obj_set_style_radius(b, 14, 0);
-        lv_obj_set_style_pad_hor(b, 16, 0);
-        lv_obj_set_style_bg_opa(b, LV_OPA_COVER, 0);
-        lv_obj_set_style_bg_color(b, lv_color_hex(i == s_city ? COLOR_ACCENT : COLOR_CARD), 0);
-        lv_obj_set_style_bg_color(b, lv_color_hex(0x3A444E), LV_STATE_PRESSED);
-        lv_obj_add_event_cb(b, on_city_pick, LV_EVENT_CLICKED, reinterpret_cast<void *>(static_cast<intptr_t>(i)));
-        lv_obj_t *l = lv_label_create(b);
-        if (i == CITY_HERE) {
-            lv_label_set_text_fmt(l, LV_SYMBOL_GPS "  %s", T("Vị trí hiện tại", "Current location"));
-        } else {
-            lv_label_set_text(l, CITIES[i].name);
-        }
-        lv_obj_align(l, LV_ALIGN_LEFT_MID, 0, 0);
-    }
+    build_search(root);                     /* over the picker; the rows are made when it opens */
 
     /* The strip where the swipe-up for the navigation bar starts: a touch there must not scroll
      * the list under it. The system reads that gesture straight from the touch panel. */
@@ -912,12 +1492,13 @@ void build_ui()
     lv_obj_align(guard, LV_ALIGN_BOTTOM_MID, 0, 0);
     lv_obj_add_flag(guard, LV_OBJ_FLAG_CLICKABLE);
     lv_obj_remove_flag(guard, LV_OBJ_FLAG_SCROLLABLE);
+    lv_obj_move_background(s_bg);           /* under the content, which was moved back above */
 }
 
 /* Show what is known, and fetch when there is nothing or it is old */
 void refresh_if_needed()
 {
-    if (s_have_wx && s_wx.city == s_city) {
+    if (s_have_wx && same_place(s_wx.place, s_city)) {
         show_weather();
         if (time(nullptr) - s_wx.fetched < REFRESH_S) {
             return;
@@ -951,14 +1532,9 @@ PhoneWeather::~PhoneWeather()
 
 bool PhoneWeather::run()
 {
-    s_city = phone_pref_get("wx_city", CITY_DEFAULT);
-    if (s_city < 0 || s_city > CITY_HERE) {
-        s_city = CITY_DEFAULT;
-    }
-    if (!s_here.valid && phone_pref_get("wx_acc", 0) != 0) {        /* the last location found */
-        const int acc = phone_pref_get("wx_acc", 0);
-        s_here = {phone_pref_get("wx_lat", 0), phone_pref_get("wx_lon", 0), abs(acc), acc > 0, true};
-    }
+    wx_cities_load();
+    load_choice();
+    load_here();                            /* the last location found */
     build_ui();
     lv_timer_create(on_timer, 200, nullptr);
     refresh_if_needed();
@@ -967,6 +1543,10 @@ bool PhoneWeather::run()
 
 bool PhoneWeather::back()
 {
+    if (s_search && !lv_obj_has_flag(s_search, LV_OBJ_FLAG_HIDDEN)) {
+        close_search();
+        return true;
+    }
     if (s_cities && !lv_obj_has_flag(s_cities, LV_OBJ_FLAG_HIDDEN)) {
         lv_obj_add_flag(s_cities, LV_OBJ_FLAG_HIDDEN);
         return true;

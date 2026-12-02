@@ -64,6 +64,7 @@
 #include "phone_quick.h"
 #include "phone_storage.h"
 #include "phone_app_video.hpp"
+#include "phone_mjpeg.h"
 
 #define APP_NAME "Video"
 
@@ -199,12 +200,6 @@ bool avi_open(const char *path, Avi &avi)
  * JPEG pictures written one after the other, as webcams and some boards record them: no index, no
  * sound, no frame rate (the user picks one). The whole file stands for the "movi" list. */
 
-bool is_raw_mjpeg(const char *path)
-{
-    const char *dot = strrchr(path, '.');
-    return dot && (strcasecmp(dot, ".mjpeg") == 0 || strcasecmp(dot, ".mjpg") == 0);
-}
-
 bool mjpeg_open(const char *path, uint32_t usec_per_frame, Avi &avi)
 {
     avi = {};
@@ -221,131 +216,6 @@ bool mjpeg_open(const char *path, uint32_t usec_per_frame, Avi &avi)
     avi.movi_end = ftell(avi.file);
     fseek(avi.file, 0, SEEK_SET);
     return avi.movi_end > 4;
-}
-
-/* Moves the file to the next start of a picture (FF D8 FF) at or after its position */
-bool mjpeg_sync(Avi &avi)
-{
-    uint8_t buf[512];
-    long base = ftell(avi.file);
-    while (base + 3 <= avi.movi_end) {
-        fseek(avi.file, base, SEEK_SET);
-        const size_t n = fread(buf, 1, sizeof(buf), avi.file);
-        if (n < 3) {
-            break;
-        }
-        for (size_t i = 0; i + 3 <= n; i++) {
-            if (buf[i] == 0xFF && buf[i + 1] == 0xD8 && buf[i + 2] == 0xFF) {
-                fseek(avi.file, base + static_cast<long>(i), SEEK_SET);
-                return true;
-            }
-        }
-        base += static_cast<long>(n) - 2;
-    }
-    return false;
-}
-
-/* Reads the next picture into in (decoder memory, grown as needed) and leaves the file just after it.
- * The marker segments are walked by their lengths, so a picture inside one (an EXIF thumbnail) does not
- * end the frame early; the coded data after SOS ends at the first marker that is not a stuffed FF 00 or
- * a restart. A broken picture is skipped: the search goes on from the next start. False at the end. */
-bool mjpeg_read(Avi &avi, uint8_t *&in, size_t &in_size, uint32_t &size)
-{
-    constexpr size_t BLOCK = 16 * 1024;
-    const jpeg_decode_memory_alloc_cfg_t cfg = {.buffer_direction = JPEG_DEC_ALLOC_INPUT_BUFFER};
-    for (int tries = 0; tries < 16; tries++) {
-        if (!mjpeg_sync(avi)) {
-            return false;
-        }
-        const long start = ftell(avi.file);
-        size_t len = 0;
-        bool eof = false;
-        /* at least n bytes of the picture in the buffer */
-        auto need = [&](size_t n) {
-            while (len < n) {
-                if (len + BLOCK > in_size) {
-                    if (len + BLOCK > FRAME_MAX + BLOCK) {
-                        return false;
-                    }
-                    size_t got = 0;
-                    auto *b = static_cast<uint8_t *>(jpeg_alloc_decoder_mem(std::max(in_size * 2, len + BLOCK), &cfg, &got));
-                    if (!b) {
-                        return false;
-                    }
-                    if (len) {
-                        memcpy(b, in, len);
-                    }
-                    free(in);
-                    in = b;
-                    in_size = got;
-                }
-                const size_t r = fread(in + len, 1, BLOCK, avi.file);
-                if (r == 0) {
-                    eof = true;
-                    return false;
-                }
-                len += r;
-            }
-            return true;
-        };
-        size_t i = 2;           // after SOI
-        bool whole = false;
-        while (need(i + 2) && in[i] == 0xFF) {
-            const uint8_t m = in[i + 1];
-            if (m == 0xFF) {                            // fill byte
-                i++;
-                continue;
-            }
-            if (m == 0xD9) {                            // EOI
-                i += 2;
-                whole = true;
-                break;
-            }
-            if (m == 0x01 || (m >= 0xD0 && m <= 0xD7)) {    // markers without a length
-                i += 2;
-                continue;
-            }
-            if (!need(i + 4)) {
-                break;
-            }
-            i += 2 + (static_cast<size_t>(in[i + 2]) << 8 | in[i + 3]);
-            if (m != 0xDA) {
-                continue;
-            }
-            /* coded data up to the next real marker */
-            bool marker = false;
-            while (need(i + 2)) {
-                auto *p = static_cast<uint8_t *>(memchr(in + i, 0xFF, len - i - 1));
-                if (!p) {
-                    i = len - 1;
-                    continue;
-                }
-                i = static_cast<size_t>(p - in);
-                const uint8_t b = in[i + 1];
-                if (b == 0x00 || (b >= 0xD0 && b <= 0xD7)) {
-                    i += 2;
-                } else if (b == 0xFF) {
-                    i++;
-                } else {
-                    marker = true;
-                    break;
-                }
-            }
-            if (!marker) {
-                break;
-            }
-        }
-        if (whole) {
-            size = static_cast<uint32_t>(i);
-            fseek(avi.file, start + static_cast<long>(i), SEEK_SET);
-            return true;
-        }
-        if (eof) {
-            return false;
-        }
-        fseek(avi.file, start + 2, SEEK_SET);       // broken: look for the next picture
-    }
-    return false;
 }
 
 /* ---- player ---- */
@@ -479,7 +349,7 @@ void player_task(void *)
     uint64_t raw_bytes = 0;         // raw MJPEG: bytes and number of the pictures read, for the length
     uint32_t raw_frames = 0;
 
-    if (!(is_raw_mjpeg(s_path.c_str()) ? mjpeg_open(s_path.c_str(), s_usec_per_frame, avi) : avi_open(s_path.c_str(), avi)) ||
+    if (!(phone_mjpeg_is_raw(s_path.c_str()) ? mjpeg_open(s_path.c_str(), s_usec_per_frame, avi) : avi_open(s_path.c_str(), avi)) ||
             jpeg_new_decoder_engine(&eng_cfg, &dec) != ESP_OK ||
             ppa_register_client(&ppa_cfg, &ppa) != ESP_OK) {
         ESP_LOGE(TAG, "cannot open %s", s_path.c_str());
@@ -523,7 +393,7 @@ void player_task(void *)
              * the chunks after it. MJPEG frames all stand alone, so any of them can start. */
             const long target = avi.movi_start + static_cast<long>(static_cast<int64_t>(avi.movi_end - avi.movi_start) * seek / 1000);
             fseek(avi.file, target, SEEK_SET);
-            if (seek == 0 || !(avi.raw ? mjpeg_sync(avi) : find_video_chunk(avi))) {
+            if (seek == 0 || !(avi.raw ? phone_mjpeg_sync(avi.file, avi.movi_end) : find_video_chunk(avi))) {
                 fseek(avi.file, seek == 0 ? avi.movi_start : avi.movi_end, SEEK_SET);
             }
             frame = static_cast<uint32_t>(static_cast<uint64_t>(avi.raw ? s_total.load() : avi.total_frames) * seek / 1000);
@@ -543,7 +413,7 @@ void player_task(void *)
         bool is_video = false, is_audio = false;
         if (avi.raw) {
             /* the whole picture is read to find its end, even one that is dropped */
-            if (!mjpeg_read(avi, in, in_size, size)) {
+            if (!phone_mjpeg_read(avi.file, avi.movi_end, in, in_size, size)) {
                 break;
             }
             next = ftell(avi.file);
@@ -1408,7 +1278,7 @@ void open_video(int index)
     s_state = ST_IDLE;
     const char *dot = strrchr(s_path.c_str(), '.');
     const bool mp4 = dot && strcasecmp(dot, ".mp4") == 0;
-    const bool raw = is_raw_mjpeg(s_path.c_str());
+    const bool raw = phone_mjpeg_is_raw(s_path.c_str());
     if (raw) {
         const int fps = std::clamp(phone_pref_get(FPS_PREF, FPS_DEFAULT), 1, 60);
         s_usec_per_frame = 1000000 / fps;
@@ -1602,7 +1472,7 @@ void add_dir(std::vector<std::string> &out, const std::string &dir, int depth)
             if (depth > 0) {
                 subdirs.push_back(path);
             }
-        } else if (dot && (strcasecmp(dot, ".avi") == 0 || strcasecmp(dot, ".mp4") == 0 || is_raw_mjpeg(e->d_name))) {
+        } else if (dot && (strcasecmp(dot, ".avi") == 0 || strcasecmp(dot, ".mp4") == 0 || phone_mjpeg_is_raw(e->d_name))) {
             out.push_back(path);
         }
     }

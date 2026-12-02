@@ -1,7 +1,7 @@
 idf_component_register(
-    SRCS phone_app_weather.cpp phone_weather_icon.c
+    SRCS phone_app_weather.cpp phone_weather_icon.c phone_weather_bg.cpp phone_weather_cities.cpp
     INCLUDE_DIRS .
-    REQUIRES brookesia_core esp32p4c5_bsp phone_app_settings esp_http_client mbedtls espressif__cjson esp_wifi esp_event
+    REQUIRES brookesia_core esp32p4c5_bsp phone_app_settings phone_app_video esp_driver_jpeg esp_http_client mbedtls espressif__cjson esp_wifi esp_event nvs_flash
     WHOLE_ARCHIVE
 )
 
