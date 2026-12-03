@@ -43,7 +43,7 @@ namespace {
 
 #define T(vi, en) phone_tr(vi, en)
 
-const char *TAG = "assistant_chat";
+const char *TAG = "ph.asst.chat";
 
 constexpr int RATE = 16000;
 constexpr int FRAME_MS = 60;

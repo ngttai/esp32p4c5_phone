@@ -33,7 +33,7 @@
 #ifdef ESP_UTILS_LOG_TAG
 #   undef ESP_UTILS_LOG_TAG
 #endif
-#define ESP_UTILS_LOG_TAG "GALLERY"
+#define ESP_UTILS_LOG_TAG "ph.gallery"
 #include "esp_lib_utils.h"
 #include "phone_ui.h"
 #include "phone_fonts.h"
@@ -52,7 +52,7 @@ namespace {
 
 #define T(vi, en) phone_tr(vi, en)
 
-const char *TAG = "phone_gallery";
+const char *TAG = "ph.gallery";
 
 constexpr const char *PHOTO_DIR = PHONE_SD_DCIM;
 constexpr int MAX_PHOTOS = 3000;            // newest ones; a name each (the cells are reused)
@@ -134,6 +134,7 @@ std::vector<Slot> s_slots;      // s_pool_rows rows of COLS cells; row r uses sl
 int s_pool_rows;
 int s_grid_left;                // x of the first column
 int s_live, s_live_max, s_made; // thumbnails held now, at most, made in all (worker only)
+int s_bad;                       // photos that could not be decoded (worker only)
 jpeg_decoder_handle_t s_dec;
 ppa_client_handle_t s_ppa;
 SemaphoreHandle_t s_codec;      // decoder + PPA
@@ -195,7 +196,11 @@ bool decode_file(const std::string &name, Picture &pic)
     if (!ok) {
         free(pic.data);
         pic.data = nullptr;
-        ESP_LOGW(TAG, "cannot decode %s", name.c_str());
+        /* the first one by name, the others only in the count when the gallery closes: a folder of
+         * broken files would print a line per thumbnail while scrolling */
+        if (s_bad++ == 0) {
+            ESP_LOGW(TAG, "cannot decode %s", name.c_str());
+        }
     }
     return ok;
 }
@@ -358,8 +363,8 @@ void stop_worker()
         ESP_LOGE(TAG, "thumbnail task did not stop");
     }
     s_task = nullptr;
-    ESP_LOGI(TAG, "%d thumbnails made, at most %d held (%d KB)", s_made, s_live_max,
-             s_live_max * THUMB * THUMB * 2 / 1024);
+    ESP_LOGI(TAG, "%d thumbnails made, at most %d held (%d KB), %d photos not decoded", s_made, s_live_max,
+             s_live_max * THUMB * THUMB * 2 / 1024, s_bad);
 }
 
 /* Move the cells to the rows near the screen (KEEP_ROWS each side, like the thumbnails) and show
@@ -413,7 +418,7 @@ void on_grid_scroll(lv_event_t *)
 void start_worker()
 {
     s_stop = false;
-    s_live = s_live_max = s_made = 0;
+    s_live = s_live_max = s_made = s_bad = 0;
     if (s_items.empty()) {
         return;
     }

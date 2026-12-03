@@ -21,11 +21,13 @@
 #include "phone_cell.h"
 #include "phone_boot_splash.h"
 #include "nvs_flash.h"
+#include "esp_app_desc.h"
+#include "esp_log.h"
 #include "boost/thread.hpp"
 #ifdef ESP_UTILS_LOG_TAG
 #   undef ESP_UTILS_LOG_TAG
 #endif
-#define ESP_UTILS_LOG_TAG "Main"
+#define ESP_UTILS_LOG_TAG "ph.main"
 #include "esp_lib_utils.h"
 
 extern "C" const lv_image_dsc_t phone_icon_no_battery;
@@ -43,9 +45,72 @@ using namespace esp_brookesia::systems::phone;
 
 constexpr bool EXAMPLE_SHOW_MEM_INFO = false;
 
+/* Log levels of library TAGs, all in one place. Lines a library prints for every normal step
+ * (each HLS segment, each codec open) bury the phone's own lines on the serial port and in the copy on the card. */
+static void log_levels_init()
+{
+    static const struct {
+        const char *tag;
+        esp_log_level_t level;
+    } levels[] = {
+        /* GMF (radio): several lines per segment; "No more data" ends every HLS segment */
+        {"ESP_GMF_TASK", ESP_LOG_WARN}, {"ESP_GMF_BLOCK", ESP_LOG_WARN}, {"ESP_GMF_PORT", ESP_LOG_WARN},
+        {"NEW_DATA_BUS", ESP_LOG_WARN}, {"ESP_GMF_POOL", ESP_LOG_WARN}, {"ESP_GMF_EL", ESP_LOG_WARN},
+        {"ESP_ES_PARSER", ESP_LOG_WARN}, {"AUD_SIMP_PLAYER", ESP_LOG_WARN}, {"HLS_Playlist", ESP_LOG_WARN},
+        {"esp-x509-crt-bundle", ESP_LOG_WARN}, {"ESP_GMF_ADEC", ESP_LOG_WARN}, {"HTTP_CLIENT", ESP_LOG_WARN},
+        {"ESP_GMF_HTTP", ESP_LOG_ERROR},
+        {"HLS_IO", ESP_LOG_WARN},               /* "Reload <url>" for every segment */
+        {"ESP_GMF_ASMP_DEC", ESP_LOG_ERROR},    /* "Not enough memory for out": it grows its buffer */
+        /* guesses the codec from the URL extension and fails on every HLS stream; its only log line */
+        {"ESP_GMF_AUDIO_HELPER", ESP_LOG_NONE},
+        /* registering the default decoders again (music app, then the player) only replaces them */
+        {"AUD_SDEC_REG", ESP_LOG_ERROR},
+        /* esp_codec_dev: three lines for every codec open */
+        {"I2S_IF", ESP_LOG_WARN}, {"Adev_Codec", ESP_LOG_WARN},
+        {"i2s_common", ESP_LOG_ERROR},          /* "dma frame num is adjusted" for every open */
+        /* AFE fetch() waits while nothing is fed (the assistant is not speaking): "Ringbuffer of AFE is empty" every 100 ms */
+        {"AFE", ESP_LOG_ERROR},
+        /* Brookesia: one "Install success" block per app at every start */
+        {"BS:Core", ESP_LOG_WARN},
+    };
+    for (const auto &l : levels) {
+        esp_log_level_set(l.tag, l.level);
+    }
+}
+
+/* LVGL lines through esp_log instead of printf: level, timestamp, level filter, and the copy on the card.
+ * buf is "[Warn] func: message file:line\n" */
+static void lvgl_log_cb(lv_log_level_t level, const char *buf)
+{
+    const char *p = strchr(buf, ']');
+    p = p ? p + 1 : buf;
+    while (*p == ' ') {
+        p++;
+    }
+    int n = static_cast<int>(strlen(p));
+    while (n > 0 && (p[n - 1] == '\n' || p[n - 1] == '\r')) {
+        n--;
+    }
+    switch (level) {
+    case LV_LOG_LEVEL_ERROR:
+        ESP_LOGE("LVGL", "%.*s", n, p);
+        break;
+    case LV_LOG_LEVEL_WARN:
+        ESP_LOGW("LVGL", "%.*s", n, p);
+        break;
+    case LV_LOG_LEVEL_TRACE:
+        ESP_LOGD("LVGL", "%.*s", n, p);
+        break;
+    default:
+        ESP_LOGI("LVGL", "%.*s", n, p);
+        break;
+    }
+}
+
 extern "C" void app_main(void)
 {
-    ESP_UTILS_LOGI("Display ESP-Brookesia phone demo");
+    log_levels_init();
+    ESP_UTILS_LOGI("ESP32-P4 phone, firmware %s", esp_app_get_description()->version);
 
     /* NVS holds the settings app preferences (language, time zone, brightness, saved Wi-Fi) */
     esp_err_t err = nvs_flash_init();
@@ -63,6 +128,10 @@ extern "C" void app_main(void)
 
     /* Start display (LVGL adapter + panel + touch) */
     ESP_UTILS_CHECK_NULL_EXIT(bsp_display_start(), "Start display failed");
+    /* Frame tasks (camera, video, gallery, second screen) take the LVGL lock with a short timeout and skip a
+     * frame when it is busy; the adapter logs each such timeout as an error. Its other lines are start-up ones. */
+    esp_log_level_set("esp_lvgl:adapter", ESP_LOG_NONE);
+    lv_log_register_print_cb(lvgl_log_cb);     /* after lv_init(), which clears it */
     /* Animated logo while the phone starts */
     if (bsp_display_lock(0)) {
         phone_boot_splash_show();

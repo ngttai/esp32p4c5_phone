@@ -1005,7 +1005,7 @@ void Game2048::motion_event_cb(lv_event_t *e)
             return;
         }
 
-        printf("score: %d\n", score);
+        ESP_UTILS_LOGD("score: %d", score);
 
         if (score >= 0) {
             app->_generate_cell_flag = true;
@@ -1017,11 +1017,11 @@ void Game2048::motion_event_cb(lv_event_t *e)
             }
         }
         if (app->maxWeight() == 11) {
-            printf("Congratualation! You win!\n");
+            ESP_UTILS_LOGI("You win");
             app->newGame();
         }
         if (app->isGameOver()) {
-            printf("Game Over\n");
+            ESP_UTILS_LOGI("Game over");
         }
     }
 }

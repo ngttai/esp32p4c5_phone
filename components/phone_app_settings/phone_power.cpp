@@ -10,7 +10,7 @@
 #include "phone_locale.h"
 #include "phone_lock.h"
 
-#define TAG "PWR"
+#define TAG "ph.power"
 
 namespace {
 
@@ -102,7 +102,7 @@ void do_off(lv_timer_t *)
 
 void on_off(lv_event_t *)
 {
-    ESP_LOGW(TAG, "Power off");
+    ESP_LOGI(TAG, "Power off");
     if (s_countdown) {
         lv_timer_delete(s_countdown);
         s_countdown = nullptr;
@@ -114,7 +114,7 @@ void on_off(lv_event_t *)
 
 void on_restart(lv_event_t *)
 {
-    ESP_LOGW(TAG, "Restart");
+    ESP_LOGI(TAG, "Restart");
     show_busy(phone_tr("Đang khởi động lại…", "Restarting…"));
     run_later(do_restart, 600);
 }
@@ -340,14 +340,17 @@ void check_low_battery(const bsp_battery_info_t &b)
 }
 
 /* Battery state in the log (and on the memory card when on): when it changes (charging, USB, battery in or
- * out), else once a minute, so a log file shows how fast the battery drained */
+ * out), else once a minute while it charges or drains, so a log file shows how fast; full or absent on USB
+ * the line does not change, every 10 minutes then */
 void log_battery(const bsp_battery_info_t &b)
 {
     static int last_state = -1;
     static bool last_usb;
     static int64_t last_us;
     const int64_t now = esp_timer_get_time();
-    if (b.state == last_state && b.vbus_present == last_usb && now - last_us < BATTERY_LOG_MS * 1000LL) {
+    const bool steady = b.state == BSP_BATTERY_FULL || b.state == BSP_BATTERY_ABSENT;
+    const int64_t every_us = BATTERY_LOG_MS * 1000LL * (steady ? 10 : 1);
+    if (b.state == last_state && b.vbus_present == last_usb && now - last_us < every_us) {
         return;
     }
     last_state = b.state;

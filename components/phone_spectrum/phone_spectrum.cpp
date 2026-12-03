@@ -21,7 +21,7 @@ namespace spectrum {
 
 namespace {
 
-const char *TAG = "spectrum";
+const char *TAG = "ph.spectrum";
 constexpr int FFT_N = 256;
 constexpr uint32_t RING = 2048;             // mono samples, power of 2
 constexpr float ATTACK = 0.55f;

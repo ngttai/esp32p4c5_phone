@@ -15,7 +15,7 @@ LV_FONT_DECLARE(splash_font_56)   // splash_font_56.c, the greeting only
 
 namespace {
 
-const char *TAG = "splash";
+const char *TAG = "ph.splash";
 
 constexpr uint32_t COLOR_BG = 0x0E1116;
 constexpr uint32_t COLOR_FG = 0xF3F4F6;

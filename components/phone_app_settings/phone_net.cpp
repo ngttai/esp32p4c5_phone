@@ -23,7 +23,7 @@
 #include "bsp/esp-bsp.h"
 #include "esp_hosted.h"
 
-#define TAG "STAT"
+#define TAG "ph.wifi"
 
 namespace {
 
@@ -325,6 +325,15 @@ bool wifi_start()
     return true;
 }
 
+/* While the C5 does not answer, every status poll logs a timeout in rpc_core and RPC_WRAP (3 lines);
+ * "does not answer" is logged once here instead */
+void rpc_logs_quiet(bool quiet)
+{
+    const esp_log_level_t level = quiet ? ESP_LOG_NONE : static_cast<esp_log_level_t>(CONFIG_LOG_DEFAULT_LEVEL);
+    esp_log_level_set("rpc_core", level);
+    esp_log_level_set("RPC_WRAP", level);
+}
+
 void worker(void *)
 {
     bool wifi_failed_logged = false;
@@ -346,6 +355,9 @@ void worker(void *)
             wifi_ap_record_t ap = {};
             if (!s_enabled) {
                 no_answer = 0;          /* switched off by the user: nothing to bring back */
+                if (dead_since) {
+                    rpc_logs_quiet(false);
+                }
                 dead_since = 0;
             }
             if (!connected && !dead_since) {
@@ -355,7 +367,8 @@ void worker(void *)
                 const esp_err_t err = esp_wifi_sta_get_ap_info(&ap);
                 if (err == ESP_OK) {
                     if (dead_since) {
-                        ESP_LOGW(TAG, "the Wi-Fi chip answers again");
+                        ESP_LOGI(TAG, "the Wi-Fi chip answers again");
+                        rpc_logs_quiet(false);
                         dead_since = 0;
                         Lock l;
                         s_st.wifi_connected = true;
@@ -367,13 +380,15 @@ void worker(void *)
                     /* the C5 answered: the AP is gone (router off, out of range), its disconnect event
                      * follows and the retries take over; not a dead chip, no restart */
                     if (dead_since) {
-                        ESP_LOGW(TAG, "the Wi-Fi chip answers again (not associated)");
+                        ESP_LOGI(TAG, "the Wi-Fi chip answers again (not associated)");
+                        rpc_logs_quiet(false);
                         dead_since = 0;
                     }
                     no_answer = 0;
                 } else if (!dead_since && ++no_answer >= DEAD_POLLS) {
                     ESP_LOGE(TAG, "the Wi-Fi chip does not answer (%d polls): Wi-Fi down", no_answer);
                     dead_since = esp_timer_get_time();
+                    rpc_logs_quiet(true);
                     {
                         Lock l;
                         s_st.wifi_connected = false;

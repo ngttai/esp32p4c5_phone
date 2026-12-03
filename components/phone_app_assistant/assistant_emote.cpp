@@ -12,7 +12,7 @@ extern "C" {
 
 namespace {
 
-const char *TAG = "assistant_emote";
+const char *TAG = "ph.asst.emote";
 
 #define EMOTE_ASSET(name) \
     extern const uint8_t name##_start[] asm("_binary_pack_" #name "_eaf_start"); \

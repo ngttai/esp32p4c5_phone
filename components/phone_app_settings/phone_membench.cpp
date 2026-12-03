@@ -11,7 +11,7 @@
 
 namespace {
 
-const char *TAG = "MEMBENCH";
+const char *TAG = "ph.membench";
 constexpr size_t PSRAM_BUF = 1024 * 1024;       // 4 x the L2 cache: the PSRAM is measured, not the cache
 constexpr size_t SRAM_BUF = 16 * 1024;
 constexpr size_t PSRAM_TOTAL = 32 * 1024 * 1024;  // bytes moved per test

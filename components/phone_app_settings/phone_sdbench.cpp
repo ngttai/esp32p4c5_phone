@@ -15,7 +15,7 @@
 
 namespace {
 
-const char *TAG = "SDBENCH";
+const char *TAG = "ph.sdbench";
 const char *HOLDER = "SD test";
 constexpr size_t FILE_SIZE = 8 * 1024 * 1024;
 constexpr size_t SRAM_BUF = 32 * 1024;

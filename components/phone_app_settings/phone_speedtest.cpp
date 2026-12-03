@@ -16,7 +16,7 @@
 
 namespace {
 
-const char *TAG = "SPEEDTEST";
+const char *TAG = "ph.speedtest";
 constexpr int64_t TEST_US = 10 * 1000 * 1000;
 constexpr int LAN_PORT = 8080;
 constexpr int ANNOUNCE_PORT = 8081;     // speed_server.py says "KSDIY-SPEED <port>" here every second

@@ -16,7 +16,7 @@
 LV_FONT_DECLARE(phone_font_mono_14);    // Code New Roman Nerd Font Mono 14 px, ASCII (fonts/OFL-CodeNewRoman.txt)
 namespace {
 
-const char *TAG = "SYSMON";
+const char *TAG = "ph.monitor";
 constexpr uint32_t PERIOD_MS = 1000;
 constexpr int LOG_EVERY = 5;            // periods
 

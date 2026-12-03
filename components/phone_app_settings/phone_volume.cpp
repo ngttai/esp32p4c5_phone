@@ -10,7 +10,7 @@
 #include "phone_locale.h"
 #include "phone_lock.h"
 
-#define TAG "VOL"
+#define TAG "ph.volume"
 
 namespace {
 

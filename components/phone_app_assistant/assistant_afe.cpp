@@ -13,7 +13,7 @@
 #include "freertos/semphr.h"
 #include "freertos/task.h"
 
-#define TAG "assistant_afe"
+#define TAG "ph.asst.afe"
 
 namespace {
 
@@ -113,8 +113,6 @@ bool open_now()
         return false;
     }
     s_iface->print_pipeline(s_afe);
-    /* fetch() waits while nothing is fed (the assistant is not speaking): "Ringbuffer of AFE is empty" every 100 ms */
-    esp_log_level_set("AFE", ESP_LOG_ERROR);
     ESP_LOGI(TAG, "open: %d samples x %d channels, wake word %s; SRAM %u -> %u, DMA %u -> %u (largest %u)", s_chunk,
              channels, s_cfg->wakenet_model_name ? s_cfg->wakenet_model_name : "?", static_cast<unsigned>(sram0),
              static_cast<unsigned>(heap_caps_get_free_size(MALLOC_CAP_INTERNAL)), static_cast<unsigned>(dma0),

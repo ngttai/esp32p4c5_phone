@@ -15,7 +15,7 @@
 
 namespace {
 
-const char *TAG = "MEMDUMP";
+const char *TAG = "ph.memdump";
 constexpr int MAX_BLOCKS = 6000;
 constexpr int MAX_TASKS = 64;
 

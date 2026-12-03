@@ -23,7 +23,7 @@
 #ifdef ESP_UTILS_LOG_TAG
 #   undef ESP_UTILS_LOG_TAG
 #endif
-#define ESP_UTILS_LOG_TAG "SETT"
+#define ESP_UTILS_LOG_TAG "ph.settings"
 #include "esp_lib_utils.h"
 #include "phone_fonts.h"
 #include "phone_keyboard.h"
@@ -45,7 +45,7 @@
 #include "phone_app_settings.hpp"
 
 #define APP_NAME "Cài đặt"
-#define TAG "SETT"
+#define TAG "ph.settings"
 #define T(vi, en) phone_tr(vi, en)
 
 extern "C" const lv_image_dsc_t phone_settings_icon;

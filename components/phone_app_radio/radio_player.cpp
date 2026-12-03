@@ -40,7 +40,7 @@ namespace radio {
 
 namespace {
 
-const char *TAG = "radio";
+const char *TAG = "ph.radio";
 constexpr int MAX_CONNECT_FAILURES = 3;     // attempts in a row without sound before giving up
 constexpr uint32_t RETRY_MS = 1200;
 constexpr uint32_t NET_WAIT_MS = 120000;     // no Internet (Wi-Fi lost, 4G not up yet): wait this long for it
@@ -397,13 +397,7 @@ bool create_player()
         media_lib_add_default_adapter();
         s_media_lib = true;
     }
-    /* GMF logs several lines per segment */
-    for (const char *tag : {"ESP_GMF_TASK", "ESP_GMF_BLOCK", "ESP_GMF_PORT", "NEW_DATA_BUS", "ESP_GMF_POOL", "ESP_GMF_EL",
-                            "ESP_ES_PARSER", "AUD_SIMP_PLAYER", "HLS_Playlist", "esp-x509-crt-bundle", "ESP_GMF_ADEC",
-                            "ESP_GMF_HTTP", "HTTP_CLIENT"
-                           }) {
-        esp_log_level_set(tag, ESP_LOG_WARN);
-    }
+    /* the log levels of the GMF TAGs are set in main.cpp (log_levels_init) */
     esp_asp_cfg_t cfg = {};
     cfg.out.cb = on_output;
     cfg.task_prio = 5;

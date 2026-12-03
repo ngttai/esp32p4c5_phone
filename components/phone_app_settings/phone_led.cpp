@@ -9,7 +9,7 @@
 
 namespace {
 
-constexpr const char *TAG = "phone_led";
+constexpr const char *TAG = "ph.led";
 constexpr int MAX_REQUESTS = 8;
 constexpr uint64_t TICK_US = 30 * 1000;
 

@@ -41,7 +41,7 @@
 #ifdef ESP_UTILS_LOG_TAG
 #   undef ESP_UTILS_LOG_TAG
 #endif
-#define ESP_UTILS_LOG_TAG "MUSIC"
+#define ESP_UTILS_LOG_TAG "ph.music"
 #include "esp_lib_utils.h"
 #include "music_service.hpp"
 #include "phone_ui.h"
@@ -66,7 +66,7 @@ namespace {
 
 #define T(vi, en) phone_tr(vi, en)
 
-const char *TAG = "phone_music";
+const char *TAG = "ph.music";
 
 constexpr const char *CARD = PHONE_SD_ROOT;
 constexpr size_t IN_SIZE = 4096;
@@ -525,7 +525,7 @@ bool play_file(const std::string &path)
                 break;          /* landed inside a frame after a jump: drop this input and read on */
             }
             if (err != ESP_AUDIO_ERR_OK) {
-                ESP_LOGE(TAG, "decode error %d in %s", err, path.c_str());
+                ESP_LOGW(TAG, "decode error %d in %s", err, path.c_str());
                 ok = opened;        /* a broken tail still counts as played */
                 goto done;
             }
@@ -538,7 +538,7 @@ bool play_file(const std::string &path)
                 esp_audio_simple_dec_info_t info = {};
                 esp_audio_simple_dec_get_info(dec, &info);
                 if (info.bits_per_sample != 16 || info.channel < 1 || info.channel > 2 || info.sample_rate == 0) {
-                    ESP_LOGE(TAG, "unsupported format: %u Hz, %u bit, %u ch", static_cast<unsigned>(info.sample_rate),
+                    ESP_LOGW(TAG, "unsupported format: %u Hz, %u bit, %u ch", static_cast<unsigned>(info.sample_rate),
                              info.bits_per_sample, info.channel);
                     ok = false;
                     goto done;

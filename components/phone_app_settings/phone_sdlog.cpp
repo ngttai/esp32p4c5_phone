@@ -19,7 +19,7 @@
 #include "phone_paths.h"
 #include "phone_storage.h"
 
-#define TAG "SDLOG"
+#define TAG "ph.sdlog"
 
 namespace {
 

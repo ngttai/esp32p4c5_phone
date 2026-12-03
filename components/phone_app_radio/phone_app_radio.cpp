@@ -30,7 +30,7 @@ namespace esp_brookesia::apps {
 
 namespace {
 
-const char *TAG = "phone_radio";
+const char *TAG = "ph.radio";
 const char *HOLD_NAME = "Radio";            // the station file is read from the card
 const char *PREF_LAST = "rad_last";
 

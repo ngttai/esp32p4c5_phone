@@ -11,7 +11,7 @@ extern const uint8_t splash_bin_end[] asm("_binary_splash_bin_end");
 
 namespace {
 
-const char *TAG = "splash";
+const char *TAG = "ph.splash";
 constexpr int LOGO = 480;               // the frames are cut from a 480 x 480 logo, centered on the screen
 constexpr uint32_t HOLD_MS = 500;       // the last frame stays a moment
 constexpr uint32_t FADE_MS = 300;

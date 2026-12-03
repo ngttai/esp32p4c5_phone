@@ -17,7 +17,7 @@
 
 namespace {
 
-const char *TAG = "phone_avi";
+const char *TAG = "ph.avi";
 
 constexpr int RATE = 16000;
 constexpr int CHUNK = RATE / 20;                    // 50 ms of microphone frames

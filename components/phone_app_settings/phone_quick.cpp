@@ -18,7 +18,7 @@ using namespace esp_brookesia::systems;
 
 namespace {
 
-const char *TAG = "quick";
+const char *TAG = "ph.quick";
 
 #define T(vi, en) phone_tr(vi, en)
 

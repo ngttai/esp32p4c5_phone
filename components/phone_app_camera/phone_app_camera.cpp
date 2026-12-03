@@ -43,7 +43,7 @@
 #ifdef ESP_UTILS_LOG_TAG
 #   undef ESP_UTILS_LOG_TAG
 #endif
-#define ESP_UTILS_LOG_TAG "CAM"
+#define ESP_UTILS_LOG_TAG "ph.camera"
 #include "esp_lib_utils.h"
 #include "phone_fonts.h"
 #include "phone_led.h"
@@ -64,7 +64,7 @@ namespace {
 
 #define T(vi, en) phone_tr(vi, en)
 
-const char *TAG = "phone_cam";
+const char *TAG = "ph.camera";
 
 constexpr int PREVIEW_W = 480;              // preview area on the screen (portrait, 3:4)
 constexpr int PREVIEW_H = 640;

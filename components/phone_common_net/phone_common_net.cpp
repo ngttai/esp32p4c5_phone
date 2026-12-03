@@ -24,7 +24,7 @@
 #include <cstdlib>
 #include <ctime>
 
-static const char *TAG = "phone_net";
+static const char *TAG = "ph.autowifi";
 
 static EventGroupHandle_t s_wifi_event_group = nullptr;
 static constexpr int WIFI_CONNECTED_BIT = BIT0;
@@ -45,7 +45,7 @@ static void wifi_event_handler(void * /*arg*/, esp_event_base_t event_base, int3
             ESP_LOGW(TAG, "Wi-Fi disconnected, retry %d/%d", s_wifi_retry_num, CONFIG_PHONE_AUTO_WIFI_MAX_RETRY);
         } else {
             xEventGroupSetBits(s_wifi_event_group, WIFI_FAIL_BIT);
-            ESP_LOGE(TAG, "Wi-Fi connect failed (max retry reached)");
+            ESP_LOGW(TAG, "Wi-Fi connect failed (max retry reached)");
         }
         return;
     }
@@ -113,9 +113,9 @@ static void wifi_auto_connect_on_boot(void)
     if (bits & WIFI_CONNECTED_BIT) {
         ESP_LOGI(TAG, "Connected to Wi-Fi");
     } else if (bits & WIFI_FAIL_BIT) {
-        ESP_LOGE(TAG, "Failed to connect to Wi-Fi");
+        ESP_LOGW(TAG, "Failed to connect to Wi-Fi");
     } else {
-        ESP_LOGE(TAG, "UNEXPECTED EVENT");
+        ESP_LOGE(TAG, "Wi-Fi wait ended without a result (bits 0x%x)", static_cast<unsigned>(bits));
     }
     ESP_LOGI(TAG, "Auto Wi-Fi done (SSID from Kconfig)");
 

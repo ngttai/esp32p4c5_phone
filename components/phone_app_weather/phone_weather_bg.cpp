@@ -18,7 +18,7 @@
 
 namespace {
 
-const char *TAG = "phone_wx_bg";
+const char *TAG = "ph.weather";
 
 constexpr int64_t FRAME_US = 1000000 / 8;       // the clips are made at 8 frames a second (gen.py FPS)
 constexpr int BAD_FRAMES = 10;                  // in a row: not a clip we can show
@@ -77,7 +77,7 @@ void player_task(void *)
         if (!phone_mjpeg_read(f, end, in, in_size, size)) {
             fseek(f, 0, SEEK_SET);              /* the loop starts again */
             if (!phone_mjpeg_read(f, end, in, in_size, size)) {
-                ESP_LOGE(TAG, "%s: no picture", s_path.c_str());
+                ESP_LOGW(TAG, "%s: no picture", s_path.c_str());
                 break;
             }
         }

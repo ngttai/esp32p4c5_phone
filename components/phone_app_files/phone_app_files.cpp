@@ -34,7 +34,7 @@
 #ifdef ESP_UTILS_LOG_TAG
 #   undef ESP_UTILS_LOG_TAG
 #endif
-#define ESP_UTILS_LOG_TAG "FILES"
+#define ESP_UTILS_LOG_TAG "ph.files"
 #include "esp_lib_utils.h"
 #include "phone_fonts.h"
 #include "phone_locale.h"
@@ -51,7 +51,7 @@ namespace {
 
 #define T(vi, en) phone_tr(vi, en)
 
-const char *TAG = "phone_files";
+const char *TAG = "ph.files";
 
 constexpr const char *ROOT = PHONE_SD_ROOT;
 constexpr int MAX_ENTRIES = 300;

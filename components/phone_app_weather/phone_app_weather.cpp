@@ -34,7 +34,7 @@
 #ifdef ESP_UTILS_LOG_TAG
 #   undef ESP_UTILS_LOG_TAG
 #endif
-#define ESP_UTILS_LOG_TAG "WEATHER"
+#define ESP_UTILS_LOG_TAG "ph.weather"
 #include "esp_lib_utils.h"
 #include "phone_ui.h"
 #include "phone_fonts.h"
@@ -58,7 +58,7 @@ namespace {
 
 #define T(vi, en) phone_tr(vi, en)
 
-const char *TAG = "phone_weather";
+const char *TAG = "ph.weather";
 
 constexpr int DAYS = 7;
 constexpr int REFRESH_S = 15 * 60;          // data older than this is fetched again when the app is shown
@@ -409,7 +409,7 @@ int http_request(const char *url, const char *post, char *body)
         body[len] = '\0';
         status = esp_http_client_get_status_code(client);
     } else {
-        ESP_LOGE(TAG, "request failed: %s", esp_err_to_name(err));
+        ESP_LOGW(TAG, "request failed: %s", esp_err_to_name(err));
     }
     esp_http_client_close(client);
     esp_http_client_cleanup(client);
@@ -535,7 +535,7 @@ bool locate(char *body)
         ESP_LOGI(TAG, "location: %d networks sent, %s, accuracy %d m", sent, s_here.by_wifi ? "by Wi-Fi" : "by IP",
                  s_here.accuracy);
     } else {
-        ESP_LOGE(TAG, "no location: HTTP %d, %d networks sent", status, sent);
+        ESP_LOGW(TAG, "no location: HTTP %d, %d networks sent", status, sent);
     }
     cJSON_Delete(root);
     if (ok) {
@@ -569,7 +569,7 @@ void fetch_task(void *)
         s_new.place = s_fetch_city;
         ok = status == 200 && parse(body, s_new);
         if (!ok) {
-            ESP_LOGE(TAG, "bad answer: HTTP %d", status);
+            ESP_LOGW(TAG, "bad answer: HTTP %d", status);
         }
     }
     free(body);
@@ -640,7 +640,7 @@ void search_task(void *)
     }
     const bool ok = root != nullptr;
     if (!ok) {
-        ESP_LOGE(TAG, "city search failed: HTTP %d", status);
+        ESP_LOGW(TAG, "city search failed: HTTP %d", status);
     }
     cJSON_Delete(root);
     free(body);

@@ -21,7 +21,7 @@ static int phone_sd_make_dirs(const char *) { return 0; }
 
 namespace {
 
-const char *TAG = "phone_wx_cities";
+const char *TAG = "ph.weather";
 
 const WxCity BUILT_IN[] = {
     {"Hà Nội", "21.0285", "105.8542"},

@@ -14,7 +14,7 @@
 #ifdef ESP_UTILS_LOG_TAG
 #   undef ESP_UTILS_LOG_TAG
 #endif
-#define ESP_UTILS_LOG_TAG "LED_RGB"
+#define ESP_UTILS_LOG_TAG "ph.ledrgb"
 #include "esp_lib_utils.h"
 #include "phone_fonts.h"
 #include "phone_led.h"

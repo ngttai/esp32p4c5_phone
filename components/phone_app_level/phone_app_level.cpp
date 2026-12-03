@@ -15,7 +15,7 @@
 #ifdef ESP_UTILS_LOG_TAG
 #   undef ESP_UTILS_LOG_TAG
 #endif
-#define ESP_UTILS_LOG_TAG "LEVEL"
+#define ESP_UTILS_LOG_TAG "ph.level"
 #include "esp_lib_utils.h"
 #include "phone_fonts.h"
 #include "phone_locale.h"

@@ -35,7 +35,7 @@
 #ifdef ESP_UTILS_LOG_TAG
 #   undef ESP_UTILS_LOG_TAG
 #endif
-#define ESP_UTILS_LOG_TAG "SCREEN2"
+#define ESP_UTILS_LOG_TAG "ph.screen2"
 #include "esp_lib_utils.h"
 #include "phone_fonts.h"
 #include "phone_locale.h"
@@ -52,7 +52,7 @@ namespace {
 
 #define T(vi, en) phone_tr(vi, en)
 
-const char *TAG = "phone_screen2";
+const char *TAG = "ph.screen2";
 
 constexpr int SCREEN_W = 480;            // panel
 constexpr int SCREEN_H = 800;
@@ -728,9 +728,14 @@ extern "C" {
                 s_rx_got = 0;
                 const bool ok = h.type == TYPE_JPG && h.x == 0 && h.y == 0 && h.width == s_host_w &&
                                 h.height == s_host_h && s_rx_total > 0 && s_rx_total <= FRAME_MAX && s_in[s_rx_buf];
-                if (!ok && h.type == TYPE_JPG) {
-                    ESP_LOGW(TAG, "skip picture: x=%u y=%u %ux%u, %u bytes", h.x, h.y, h.width, h.height,
+                /* a PC sending another size sends it for every frame: one line until a picture fits again */
+                static bool s_skip_logged;
+                if (!ok && h.type == TYPE_JPG && !s_skip_logged) {
+                    ESP_LOGW(TAG, "skip pictures: x=%u y=%u %ux%u, %u bytes", h.x, h.y, h.width, h.height,
                              static_cast<unsigned>(s_rx_total));
+                    s_skip_logged = true;
+                } else if (ok) {
+                    s_skip_logged = false;
                 }
                 s_rx_active = ok;
                 s_rx_skip = !ok && s_rx_total > 0;

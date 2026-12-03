@@ -29,7 +29,7 @@
 #ifdef ESP_UTILS_LOG_TAG
 #   undef ESP_UTILS_LOG_TAG
 #endif
-#define ESP_UTILS_LOG_TAG "RECORDER"
+#define ESP_UTILS_LOG_TAG "ph.recorder"
 #include "esp_lib_utils.h"
 #include "phone_audio.h"
 #include "phone_fonts.h"
@@ -49,7 +49,7 @@ namespace {
 
 #define T(vi, en) phone_tr(vi, en)
 
-constexpr const char *TAG = "recorder";
+constexpr const char *TAG = "ph.recorder";
 constexpr const char *HOLD_NAME = "Recorder";
 constexpr const char *REC_DIR = PHONE_SD_RECORDINGS;
 

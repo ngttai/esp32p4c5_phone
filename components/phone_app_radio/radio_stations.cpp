@@ -15,7 +15,7 @@ namespace radio {
 
 namespace {
 
-const char *TAG = "radio_list";
+const char *TAG = "ph.radio";
 const char *PATH = PHONE_SD_RADIO_STATIONS;
 constexpr long MAX_FILE = 64 * 1024;
 constexpr size_t MAX_STATIONS = 100;

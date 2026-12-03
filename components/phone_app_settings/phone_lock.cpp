@@ -20,7 +20,7 @@
 #include "phone_net.h"
 #include "phone_power.h"
 
-#define TAG "LOCK"
+#define TAG "ph.lock"
 
 LV_FONT_DECLARE(phone_font_clock_120);
 /* Launcher wallpaper of the 480x800 dark stylesheet (shown centered on 0x1A1A1A, as on the launcher) */

@@ -14,7 +14,7 @@
 #include "bsp/esp-bsp.h"
 #include "phone_cell.h"
 
-#define TAG "CELL"
+#define TAG "ph.celltest"
 
 namespace {
 

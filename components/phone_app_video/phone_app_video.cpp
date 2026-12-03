@@ -54,7 +54,7 @@
 #ifdef ESP_UTILS_LOG_TAG
 #   undef ESP_UTILS_LOG_TAG
 #endif
-#define ESP_UTILS_LOG_TAG "VIDEO"
+#define ESP_UTILS_LOG_TAG "ph.video"
 #include "esp_lib_utils.h"
 #include "phone_ui.h"
 #include "phone_audio.h"
@@ -76,7 +76,7 @@ namespace {
 
 #define T(vi, en) phone_tr(vi, en)
 
-const char *TAG = "phone_video";
+const char *TAG = "ph.video";
 
 constexpr const char *CARD = PHONE_SD_ROOT;
 const char *const HOLD_NAME = "Video";     // holder of the card while the app runs (phone_storage_hold)
@@ -513,7 +513,7 @@ void player_task(void *)
                         }
                         bad_frames = 0;
                     } else if (++bad_frames > 10) {
-                        ESP_LOGE(TAG, "frames cannot be decoded: not baseline MJPEG?");
+                        ESP_LOGW(TAG, "frames cannot be decoded: not baseline MJPEG?");
                         ok = false;
                         break;
                     }
@@ -704,7 +704,7 @@ void mp4_sound_task(void *arg)
             cfg.no_adts_header = !(item[4] == 0xFF && (item[5] & 0xF0) == 0xF0);
             cfg.aac_plus_enable = true;
             if (esp_aac_dec_open(&cfg, sizeof(cfg), &dec) != ESP_AUDIO_ERR_OK) {
-                ESP_LOGE(TAG, "AAC decoder");
+                ESP_LOGE(TAG, "AAC decoder open failed: %d Hz, %d ch", static_cast<int>(cfg.sample_rate), static_cast<int>(cfg.channel));
                 dec = nullptr;
                 dec_failed = true;
             } else {
@@ -837,7 +837,7 @@ void mp4_player_task(void *)
         if (esp_extractor_open(&cfg, &ex) != ESP_EXTRACTOR_ERR_OK || esp_extractor_parse_stream(ex) != ESP_EXTRACTOR_ERR_OK ||
                 esp_extractor_get_stream_info(ex, ESP_EXTRACTOR_STREAM_TYPE_VIDEO, 0, &vinfo) != ESP_EXTRACTOR_ERR_OK ||
                 vinfo.video_info.format != ESP_EXTRACTOR_VIDEO_FORMAT_H264) {
-            ESP_LOGE(TAG, "%s: no H.264 video", s_path.c_str());
+            ESP_LOGW(TAG, "%s: no H.264 video", s_path.c_str());
             goto done;
         }
     }
@@ -1002,7 +1002,7 @@ void mp4_player_task(void *)
         t_dec += esp_timer_get_time() - t0;
         if (!picture) {
             if (++bad_frames > MP4_BAD_FRAMES) {
-                ESP_LOGE(TAG, "frames cannot be decoded: not constrained baseline H.264?");
+                ESP_LOGW(TAG, "frames cannot be decoded: not constrained baseline H.264?");
                 ok = false;
                 break;
             }

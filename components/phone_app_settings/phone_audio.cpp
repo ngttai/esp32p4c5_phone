@@ -8,7 +8,7 @@
 #include "freertos/task.h"
 #include "bsp/esp-bsp.h"
 
-#define TAG "AUD"
+#define TAG "ph.audio"
 
 namespace {
 

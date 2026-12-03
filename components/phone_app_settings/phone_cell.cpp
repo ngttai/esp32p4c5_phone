@@ -22,7 +22,7 @@
 #include "phone_locale.h"
 #include "phone_net.h"
 
-#define TAG "CELL"
+#define TAG "ph.cell"
 #define T(vi, en) phone_tr(vi, en)
 
 namespace {

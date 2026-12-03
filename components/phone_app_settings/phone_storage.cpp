@@ -10,7 +10,7 @@
 #include "bsp/esp-bsp.h"
 #include "phone_sdlog.h"
 
-#define TAG "SD"
+#define TAG "ph.sd"
 
 namespace {
 

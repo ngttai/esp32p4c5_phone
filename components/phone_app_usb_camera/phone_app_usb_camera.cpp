@@ -35,7 +35,7 @@
 #ifdef ESP_UTILS_LOG_TAG
 #   undef ESP_UTILS_LOG_TAG
 #endif
-#define ESP_UTILS_LOG_TAG "USBCAM"
+#define ESP_UTILS_LOG_TAG "ph.usbcam"
 #include "esp_lib_utils.h"
 #include "phone_fonts.h"
 #include "phone_locale.h"
@@ -53,7 +53,7 @@ namespace {
 
 #define T(vi, en) phone_tr(vi, en)
 
-const char *TAG = "phone_usbcam";
+const char *TAG = "ph.usbcam";
 
 constexpr int ALIGN = 128;                  // L2 cache line, required for PPA output buffers
 constexpr int CONTROLS_H = 150;             // bar under the picture
@@ -305,7 +305,7 @@ void worker(void *)
                 ESP_LOGI(TAG, "webcam: %u x %u MJPEG", fmt.h_res, fmt.v_res);
                 s_state = ST_STREAMING;
             } else {
-                ESP_LOGE(TAG, "cannot open the webcam (no MJPEG format up to %d x %d?)", MAX_W, MAX_H);
+                ESP_LOGW(TAG, "cannot open the webcam (no MJPEG format up to %d x %d?)", MAX_W, MAX_H);
                 if (s_stream) {
                     uvc_host_stream_close(s_stream);
                     s_stream = nullptr;

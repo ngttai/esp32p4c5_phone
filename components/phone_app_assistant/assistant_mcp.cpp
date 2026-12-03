@@ -12,7 +12,7 @@
 #include "phone_net.h"
 #include "phone_power.h"
 
-#define TAG "assistant_mcp"
+#define TAG "ph.asst.mcp"
 
 namespace {
 

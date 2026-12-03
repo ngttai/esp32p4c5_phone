@@ -8,7 +8,7 @@
 #include "freertos/task.h"
 #include "model_path.h"
 
-#define TAG "assistant_wake"
+#define TAG "ph.asst.wake"
 
 namespace {
 

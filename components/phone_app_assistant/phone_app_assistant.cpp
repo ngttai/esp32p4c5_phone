@@ -24,7 +24,7 @@
 #ifdef ESP_UTILS_LOG_TAG
 #   undef ESP_UTILS_LOG_TAG
 #endif
-#define ESP_UTILS_LOG_TAG "ASSIST"
+#define ESP_UTILS_LOG_TAG "ph.asst"
 #include "esp_lib_utils.h"
 #include "phone_ui.h"
 #include "phone_fonts.h"
@@ -45,7 +45,7 @@ namespace {
 
 #define T(vi, en) phone_tr(vi, en)
 
-const char *TAG = "phone_assistant";
+const char *TAG = "ph.asst";
 
 constexpr uint32_t ACTIVATION_POLL_MS = 10000;  // between two checks while waiting for the code to be entered
 constexpr uint32_t RETRY_MS = 3000;             // after a failed request
