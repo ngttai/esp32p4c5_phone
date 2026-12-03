@@ -55,9 +55,15 @@ namespace {
 const char *TAG = "phone_gallery";
 
 constexpr const char *PHOTO_DIR = PHONE_SD_DCIM;
-constexpr int MAX_PHOTOS = 120;             // newest ones; each thumbnail takes 45 KB of PSRAM
+constexpr int MAX_PHOTOS = 3000;            // newest ones; a grid cell each (a few hundred bytes)
 constexpr int THUMB = 150;                  // thumbnail and grid cell size, px
 constexpr int GRID_GAP = 10;
+constexpr int COLS = 3;
+constexpr int ROW_H = THUMB + GRID_GAP;
+/* Thumbnails (45 KB of PSRAM each) exist only near the screen: made up to LOAD_ROWS rows above and
+ * below it, freed beyond KEEP_ROWS. About 20 rows x 3 = 2.7 MB at most, whatever the number of photos. */
+constexpr int LOAD_ROWS = 3;
+constexpr int KEEP_ROWS = 6;
 constexpr int HEADER_H = 56;
 constexpr int ALIGN = 128;                  // L2 cache line, required for PPA output buffers
 constexpr size_t MAX_FILE = 4 * 1024 * 1024;
@@ -77,9 +83,11 @@ constexpr int SHEET_ANIM_MS = 180;
 
 struct Item {
     std::string name;
-    lv_image_dsc_t dsc;         // thumbnail, valid once thumb is set
-    uint8_t *thumb;
+    lv_image_dsc_t dsc;         // thumbnail, valid while thumb is set
+    uint8_t *thumb;             // set and freed by the worker only (with the LVGL lock)
     lv_obj_t *cell;
+    lv_obj_t *img;              // the thumbnail in the cell
+    bool failed;                // cannot be decoded: not tried again
 };
 
 struct Picture {                // one decoded JPEG
@@ -111,6 +119,11 @@ uint32_t s_delete_armed_until;
 
 std::vector<Item> s_items;
 int s_total;                    // photos on the card; s_items holds the newest MAX_PHOTOS
+lv_style_t s_cell_style;
+std::atomic<int> s_first_row;   // top row of the grid on screen
+int s_screen_rows;              // rows on screen, counting the partial ones
+int s_grid_left;                // x of the first column
+int s_live, s_live_max, s_made; // thumbnails held now, at most, made in all (worker only)
 jpeg_decoder_handle_t s_dec;
 ppa_client_handle_t s_ppa;
 SemaphoreHandle_t s_codec;      // decoder + PPA
@@ -240,30 +253,85 @@ uint8_t *make_thumb(const std::string &name, int &side_out)
     return thumb;
 }
 
+/* Is the photo at index within `around` rows of the screen */
+bool near_screen(int index, int around)
+{
+    const int row = index / COLS;
+    const int first = s_first_row;
+    return row >= first - around && row < first + s_screen_rows + around;
+}
+
+/* Next photo to make a thumbnail for: the rows on screen top to bottom, then below, then above */
+int next_missing()
+{
+    const int n = static_cast<int>(s_items.size());
+    const int first = s_first_row;
+    const int top = std::min(n, first * COLS);
+    const int end = std::min(n, (first + s_screen_rows + LOAD_ROWS) * COLS);
+    for (int i = top; i < end; i++) {
+        if (!s_items[i].thumb && !s_items[i].failed) {
+            return i;
+        }
+    }
+    for (int i = top - 1; i >= std::max(0, (first - LOAD_ROWS) * COLS); i--) {
+        if (!s_items[i].thumb && !s_items[i].failed) {
+            return i;
+        }
+    }
+    return -1;
+}
+
+/* With the LVGL lock held: free the thumbnails far from the screen */
+void drop_far()
+{
+    for (size_t i = 0; i < s_items.size(); i++) {
+        Item &it = s_items[i];
+        if (it.thumb && !near_screen(static_cast<int>(i), KEEP_ROWS)) {
+            lv_obj_delete(it.img);
+            it.img = nullptr;
+            lv_image_cache_drop(&it.dsc);
+            heap_caps_free(it.thumb);
+            it.thumb = nullptr;
+            s_live--;
+        }
+    }
+}
+
 void worker(void *)
 {
-    for (size_t i = 0; i < s_items.size() && !s_stop; i++) {
+    while (!s_stop) {
+        const int i = next_missing();
+        if (i < 0) {
+            ulTaskNotifyTake(pdTRUE, pdMS_TO_TICKS(100));       /* until the grid scrolls */
+            continue;
+        }
         int side = 0;
         uint8_t *thumb = make_thumb(s_items[i].name, side);
-        bool shown = false;
-        while (thumb && !shown && !s_stop) {
+        if (!thumb) {
+            s_items[i].failed = true;
+            continue;
+        }
+        s_made++;
+        bool done = false;
+        while (!done && !s_stop) {
             if (bsp_display_lock(50)) {
                 Item &it = s_items[i];
-                it.thumb = thumb;
-                fill_dsc(it.dsc, thumb, side, side);
-                if (it.cell) {
-                    lv_obj_t *img = lv_image_create(it.cell);
-                    lv_image_set_src(img, &it.dsc);
-                    lv_obj_center(img);
-                    lv_obj_remove_flag(img, LV_OBJ_FLAG_CLICKABLE);
+                if (near_screen(i, KEEP_ROWS)) {                /* the grid may have moved meanwhile */
+                    it.thumb = thumb;
+                    thumb = nullptr;
+                    fill_dsc(it.dsc, it.thumb, side, side);
+                    it.img = lv_image_create(it.cell);
+                    lv_image_set_src(it.img, &it.dsc);
+                    lv_obj_center(it.img);
+                    lv_obj_remove_flag(it.img, LV_OBJ_FLAG_CLICKABLE);
+                    s_live_max = std::max(s_live_max, ++s_live);
                 }
-                shown = true;
+                drop_far();
+                done = true;
                 bsp_display_unlock();
             }
         }
-        if (thumb && !shown) {
-            heap_caps_free(thumb);
-        }
+        heap_caps_free(thumb);
     }
     xSemaphoreGive(s_done);
     vTaskDelete(nullptr);
@@ -280,11 +348,26 @@ void stop_worker()
         ESP_LOGE(TAG, "thumbnail task did not stop");
     }
     s_task = nullptr;
+    ESP_LOGI(TAG, "%d thumbnails made, at most %d held (%d KB)", s_made, s_live_max,
+             s_live_max * THUMB * THUMB * 2 / 1024);
+}
+
+/* The worker follows the scroll: thumbnails near the new rows first, far ones freed */
+void on_grid_scroll(lv_event_t *)
+{
+    const int row = std::max(0, static_cast<int>(lv_obj_get_scroll_y(s_grid)) / ROW_H);
+    if (row != s_first_row) {
+        s_first_row = row;
+        if (s_task) {
+            xTaskNotifyGive(s_task);
+        }
+    }
 }
 
 void start_worker()
 {
     s_stop = false;
+    s_live = s_live_max = s_made = 0;
     if (s_items.empty()) {
         return;
     }
@@ -296,7 +379,10 @@ void start_worker()
 void free_items()
 {
     for (Item &it : s_items) {
-        heap_caps_free(it.thumb);
+        if (it.thumb) {
+            lv_image_cache_drop(&it.dsc);
+            heap_caps_free(it.thumb);
+        }
     }
     s_items.clear();
 }
@@ -390,25 +476,33 @@ void on_cell(lv_event_t *e)
 void reload()
 {
     stop_worker();
+    const int32_t scroll_y = lv_obj_get_scroll_y(s_grid);  /* kept across a delete */
     lv_obj_clean(s_grid);
     free_items();
     const bool mounted = phone_storage_get(nullptr, nullptr) == PHONE_STORAGE_MOUNTED;
     if (mounted) {
         scan_photos();
     }
+    /* one cell per photo, placed by hand (a flex layout of thousands of cells is slow); the
+     * thumbnails come from the worker for the rows near the screen */
+    const int left = s_grid_left;
+    const int64_t t0 = esp_timer_get_time();
     for (size_t i = 0; i < s_items.size(); i++) {
         lv_obj_t *cell = lv_obj_create(s_grid);
         lv_obj_remove_style_all(cell);
+        lv_obj_add_style(cell, &s_cell_style, 0);
         lv_obj_set_size(cell, THUMB, THUMB);
-        lv_obj_set_style_bg_opa(cell, LV_OPA_COVER, 0);
-        lv_obj_set_style_bg_color(cell, lv_color_hex(COLOR_CELL), 0);
-        lv_obj_set_style_radius(cell, 8, 0);
-        lv_obj_set_style_clip_corner(cell, true, 0);
+        lv_obj_set_pos(cell, left + static_cast<int>(i % COLS) * ROW_H, static_cast<int>(i / COLS) * ROW_H);
         lv_obj_remove_flag(cell, LV_OBJ_FLAG_SCROLLABLE);
         lv_obj_add_flag(cell, LV_OBJ_FLAG_CLICKABLE);
         lv_obj_add_event_cb(cell, on_cell, LV_EVENT_CLICKED, reinterpret_cast<void *>(static_cast<intptr_t>(i)));
         s_items[i].cell = cell;
     }
+    lv_obj_update_layout(s_grid);
+    lv_obj_scroll_to_y(s_grid, scroll_y, LV_ANIM_OFF);     /* clamped to the new height */
+    s_first_row = std::max(0, static_cast<int>(lv_obj_get_scroll_y(s_grid)) / ROW_H);
+    ESP_LOGI(TAG, "%d cells in %d ms", static_cast<int>(s_items.size()),
+             static_cast<int>((esp_timer_get_time() - t0) / 1000));
     s_total = mounted ? s_total : 0;
     if (s_total > static_cast<int>(s_items.size())) {
         lv_label_set_text_fmt(s_count, "%d / %d %s", static_cast<int>(s_items.size()), s_total, T("ảnh", "photos"));
@@ -436,6 +530,10 @@ void close_info_sheet()
 
 void close_viewer()
 {
+    /* back in the grid at the photo last shown, which swipes may have moved far */
+    if (s_view_index >= 0 && s_view_index < static_cast<int>(s_items.size())) {
+        lv_obj_scroll_to_view(s_items[s_view_index].cell, LV_ANIM_OFF);
+    }
     lv_obj_add_flag(s_viewer, LV_OBJ_FLAG_HIDDEN);
     lv_image_set_src(s_view_img, nullptr);
     s_view_index = -1;
@@ -803,13 +901,22 @@ void build_ui()
     lv_obj_remove_style_all(s_grid);
     lv_obj_set_size(s_grid, root_w, root_h - HEADER_H);
     lv_obj_set_y(s_grid, HEADER_H);
-    lv_obj_set_flex_flow(s_grid, LV_FLEX_FLOW_ROW_WRAP);
-    lv_obj_set_style_pad_hor(s_grid, (root_w - 3 * THUMB - 2 * GRID_GAP) / 2, 0);
     lv_obj_set_style_pad_bottom(s_grid, 28, 0);
-    lv_obj_set_style_pad_column(s_grid, GRID_GAP, 0);
-    lv_obj_set_style_pad_row(s_grid, GRID_GAP, 0);
     lv_obj_set_scroll_dir(s_grid, LV_DIR_VER);
     phone_ui_scrollbar(s_grid);
+    lv_obj_add_event_cb(s_grid, on_grid_scroll, LV_EVENT_SCROLL, nullptr);
+    s_screen_rows = (root_h - HEADER_H + ROW_H - 1) / ROW_H + 1;
+    s_grid_left = (root_w - COLS * THUMB - (COLS - 1) * GRID_GAP) / 2;
+
+    static bool cell_style_ready;               /* shared by every cell, kept for the next run */
+    if (!cell_style_ready) {
+        lv_style_init(&s_cell_style);
+        lv_style_set_bg_opa(&s_cell_style, LV_OPA_COVER);
+        lv_style_set_bg_color(&s_cell_style, lv_color_hex(COLOR_CELL));
+        lv_style_set_radius(&s_cell_style, 8);
+        lv_style_set_clip_corner(&s_cell_style, true);
+        cell_style_ready = true;
+    }
 
     s_empty = lv_label_create(root);
     lv_obj_set_style_text_color(s_empty, lv_color_hex(COLOR_SUB), 0);
