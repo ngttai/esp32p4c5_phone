@@ -55,13 +55,15 @@ namespace {
 const char *TAG = "phone_gallery";
 
 constexpr const char *PHOTO_DIR = PHONE_SD_DCIM;
-constexpr int MAX_PHOTOS = 3000;            // newest ones; a grid cell each (a few hundred bytes)
+constexpr int MAX_PHOTOS = 3000;            // newest ones; a name each (the cells are reused)
 constexpr int THUMB = 150;                  // thumbnail and grid cell size, px
 constexpr int GRID_GAP = 10;
 constexpr int COLS = 3;
 constexpr int ROW_H = THUMB + GRID_GAP;
 /* Thumbnails (45 KB of PSRAM each) exist only near the screen: made up to LOAD_ROWS rows above and
- * below it, freed beyond KEEP_ROWS. About 20 rows x 3 = 2.7 MB at most, whatever the number of photos. */
+ * below it, freed beyond KEEP_ROWS. About 20 rows x 3 = 2.7 MB at most, whatever the number of photos.
+ * The grid has cells for those rows only (the screen and KEEP_ROWS each side, about 54), moved to the
+ * rows that come into view: a cell per photo made scrolling twice slower with 600 photos. */
 constexpr int LOAD_ROWS = 3;
 constexpr int KEEP_ROWS = 6;
 constexpr int HEADER_H = 56;
@@ -85,9 +87,15 @@ struct Item {
     std::string name;
     lv_image_dsc_t dsc;         // thumbnail, valid while thumb is set
     uint8_t *thumb;             // set and freed by the worker only (with the LVGL lock)
-    lv_obj_t *cell;
-    lv_obj_t *img;              // the thumbnail in the cell
+    int slot = -1;              // the cell showing it, -1 = none
     bool failed;                // cannot be decoded: not tried again
+};
+
+struct Slot {                   // a grid cell, moved from row to row
+    lv_obj_t *cell;
+    lv_obj_t *img;              // the thumbnail of the photo it shows
+    int row;                    // -1 = not placed
+    int index;                  // the photo, -1 = none (past the last one)
 };
 
 struct Picture {                // one decoded JPEG
@@ -122,6 +130,8 @@ int s_total;                    // photos on the card; s_items holds the newest 
 lv_style_t s_cell_style;
 std::atomic<int> s_first_row;   // top row of the grid on screen
 int s_screen_rows;              // rows on screen, counting the partial ones
+std::vector<Slot> s_slots;      // s_pool_rows rows of COLS cells; row r uses slot row r % s_pool_rows
+int s_pool_rows;
 int s_grid_left;                // x of the first column
 int s_live, s_live_max, s_made; // thumbnails held now, at most, made in all (worker only)
 jpeg_decoder_handle_t s_dec;
@@ -287,8 +297,9 @@ void drop_far()
     for (size_t i = 0; i < s_items.size(); i++) {
         Item &it = s_items[i];
         if (it.thumb && !near_screen(static_cast<int>(i), KEEP_ROWS)) {
-            lv_obj_delete(it.img);
-            it.img = nullptr;
+            if (it.slot >= 0) {             /* near the top the cells reach a bit further than the thumbnails */
+                lv_image_set_src(s_slots[it.slot].img, nullptr);
+            }
             lv_image_cache_drop(&it.dsc);
             heap_caps_free(it.thumb);
             it.thumb = nullptr;
@@ -320,10 +331,9 @@ void worker(void *)
                     it.thumb = thumb;
                     thumb = nullptr;
                     fill_dsc(it.dsc, it.thumb, side, side);
-                    it.img = lv_image_create(it.cell);
-                    lv_image_set_src(it.img, &it.dsc);
-                    lv_obj_center(it.img);
-                    lv_obj_remove_flag(it.img, LV_OBJ_FLAG_CLICKABLE);
+                    if (it.slot >= 0) {
+                        lv_image_set_src(s_slots[it.slot].img, &it.dsc);
+                    }
                     s_live_max = std::max(s_live_max, ++s_live);
                 }
                 drop_far();
@@ -352,12 +362,48 @@ void stop_worker()
              s_live_max * THUMB * THUMB * 2 / 1024);
 }
 
-/* The worker follows the scroll: thumbnails near the new rows first, far ones freed */
+/* Move the cells to the rows near the screen (KEEP_ROWS each side, like the thumbnails) and show
+ * the photo of each; only rows that changed are touched */
+void bind_rows()
+{
+    if (s_slots.empty()) {
+        return;
+    }
+    const int n = static_cast<int>(s_items.size());
+    const int first = std::max(0, s_first_row - KEEP_ROWS);
+    for (int r = first; r < first + s_pool_rows; r++) {
+        const int base = (r % s_pool_rows) * COLS;
+        if (s_slots[base].row == r) {
+            continue;
+        }
+        for (int c = 0; c < COLS; c++) {
+            Slot &s = s_slots[base + c];
+            if (s.index >= 0) {
+                s_items[s.index].slot = -1;
+            }
+            s.row = r;
+            s.index = r * COLS + c < n ? r * COLS + c : -1;
+            if (s.index < 0) {
+                lv_image_set_src(s.img, nullptr);
+                lv_obj_add_flag(s.cell, LV_OBJ_FLAG_HIDDEN);
+                continue;
+            }
+            Item &it = s_items[s.index];
+            it.slot = base + c;
+            lv_obj_set_pos(s.cell, s_grid_left + c * ROW_H, r * ROW_H);
+            lv_image_set_src(s.img, it.thumb ? &it.dsc : nullptr);
+            lv_obj_remove_flag(s.cell, LV_OBJ_FLAG_HIDDEN);
+        }
+    }
+}
+
+/* The cells and the worker follow the scroll: thumbnails near the new rows first, far ones freed */
 void on_grid_scroll(lv_event_t *)
 {
     const int row = std::max(0, static_cast<int>(lv_obj_get_scroll_y(s_grid)) / ROW_H);
     if (row != s_first_row) {
         s_first_row = row;
+        bind_rows();
         if (s_task) {
             xTaskNotifyGive(s_task);
         }
@@ -384,7 +430,7 @@ void free_items()
             heap_caps_free(it.thumb);
         }
     }
-    s_items.clear();
+    std::vector<Item>().swap(s_items);         /* clear() would keep the room of every name */
 }
 
 /* Names like IMG_20261202_140512.jpg (Camera, USB camera, many phones) carry the time they were taken */
@@ -469,7 +515,10 @@ void show_viewer(int index);
 
 void on_cell(lv_event_t *e)
 {
-    show_viewer(static_cast<int>(reinterpret_cast<intptr_t>(lv_event_get_user_data(e))));
+    const int slot = static_cast<int>(reinterpret_cast<intptr_t>(lv_event_get_user_data(e)));
+    if (slot >= 0 && slot < static_cast<int>(s_slots.size()) && s_slots[slot].index >= 0) {
+        show_viewer(s_slots[slot].index);
+    }
 }
 
 /* Rebuild the grid from the card; stops and restarts the thumbnail task */
@@ -477,32 +526,44 @@ void reload()
 {
     stop_worker();
     const int32_t scroll_y = lv_obj_get_scroll_y(s_grid);  /* kept across a delete */
+    s_slots.clear();
     lv_obj_clean(s_grid);
     free_items();
     const bool mounted = phone_storage_get(nullptr, nullptr) == PHONE_STORAGE_MOUNTED;
     if (mounted) {
         scan_photos();
     }
-    /* one cell per photo, placed by hand (a flex layout of thousands of cells is slow); the
-     * thumbnails come from the worker for the rows near the screen */
-    const int left = s_grid_left;
-    const int64_t t0 = esp_timer_get_time();
-    for (size_t i = 0; i < s_items.size(); i++) {
-        lv_obj_t *cell = lv_obj_create(s_grid);
-        lv_obj_remove_style_all(cell);
-        lv_obj_add_style(cell, &s_cell_style, 0);
-        lv_obj_set_size(cell, THUMB, THUMB);
-        lv_obj_set_pos(cell, left + static_cast<int>(i % COLS) * ROW_H, static_cast<int>(i / COLS) * ROW_H);
-        lv_obj_remove_flag(cell, LV_OBJ_FLAG_SCROLLABLE);
-        lv_obj_add_flag(cell, LV_OBJ_FLAG_CLICKABLE);
-        lv_obj_add_event_cb(cell, on_cell, LV_EVENT_CLICKED, reinterpret_cast<void *>(static_cast<intptr_t>(i)));
-        s_items[i].cell = cell;
+    /* an empty object as tall as all the rows gives the scroll range; the cells (placed by hand,
+     * a flex layout would move them back) are reused for the rows near the screen */
+    const int rows = (static_cast<int>(s_items.size()) + COLS - 1) / COLS;
+    if (rows > 0) {
+        lv_obj_t *spacer = lv_obj_create(s_grid);
+        lv_obj_remove_style_all(spacer);
+        lv_obj_set_size(spacer, 1, rows * ROW_H - GRID_GAP);
+        lv_obj_remove_flag(spacer, static_cast<lv_obj_flag_t>(LV_OBJ_FLAG_CLICKABLE | LV_OBJ_FLAG_SCROLLABLE));
+    }
+    s_pool_rows = s_screen_rows + 2 * KEEP_ROWS;
+    s_slots.resize(rows > 0 ? s_pool_rows * COLS : 0);
+    for (size_t i = 0; i < s_slots.size(); i++) {
+        Slot &s = s_slots[i];
+        s.cell = lv_obj_create(s_grid);
+        lv_obj_remove_style_all(s.cell);
+        lv_obj_add_style(s.cell, &s_cell_style, 0);
+        lv_obj_set_size(s.cell, THUMB, THUMB);
+        lv_obj_remove_flag(s.cell, LV_OBJ_FLAG_SCROLLABLE);
+        lv_obj_add_flag(s.cell, static_cast<lv_obj_flag_t>(LV_OBJ_FLAG_CLICKABLE | LV_OBJ_FLAG_HIDDEN));
+        lv_obj_add_event_cb(s.cell, on_cell, LV_EVENT_CLICKED, reinterpret_cast<void *>(static_cast<intptr_t>(i)));
+        s.img = lv_image_create(s.cell);
+        lv_obj_center(s.img);
+        lv_obj_remove_flag(s.img, LV_OBJ_FLAG_CLICKABLE);
+        s.row = -1;
+        s.index = -1;
     }
     lv_obj_update_layout(s_grid);
+    s_first_row = -1;                                       /* placed below, whatever the scroll does */
     lv_obj_scroll_to_y(s_grid, scroll_y, LV_ANIM_OFF);     /* clamped to the new height */
     s_first_row = std::max(0, static_cast<int>(lv_obj_get_scroll_y(s_grid)) / ROW_H);
-    ESP_LOGI(TAG, "%d cells in %d ms", static_cast<int>(s_items.size()),
-             static_cast<int>((esp_timer_get_time() - t0) / 1000));
+    bind_rows();
     s_total = mounted ? s_total : 0;
     if (s_total > static_cast<int>(s_items.size())) {
         lv_label_set_text_fmt(s_count, "%d / %d %s", static_cast<int>(s_items.size()), s_total, T("ảnh", "photos"));
@@ -532,7 +593,14 @@ void close_viewer()
 {
     /* back in the grid at the photo last shown, which swipes may have moved far */
     if (s_view_index >= 0 && s_view_index < static_cast<int>(s_items.size())) {
-        lv_obj_scroll_to_view(s_items[s_view_index].cell, LV_ANIM_OFF);
+        const int top = s_view_index / COLS * ROW_H;
+        const int y = lv_obj_get_scroll_y(s_grid);
+        const int h = lv_obj_get_content_height(s_grid);
+        if (top < y) {
+            lv_obj_scroll_to_y(s_grid, top, LV_ANIM_OFF);
+        } else if (top + THUMB > y + h) {
+            lv_obj_scroll_to_y(s_grid, top + THUMB - h, LV_ANIM_OFF);
+        }
     }
     lv_obj_add_flag(s_viewer, LV_OBJ_FLAG_HIDDEN);
     lv_image_set_src(s_view_img, nullptr);
@@ -1078,6 +1146,7 @@ bool PhoneGallery::close()
     stop_worker();
     phone_storage_release(s_hold_name);
     /* the widgets still point at the buffers until the core deletes the screen */
+    std::vector<Slot>().swap(s_slots);
     if (s_root) {
         lv_obj_clean(s_root);
     }
