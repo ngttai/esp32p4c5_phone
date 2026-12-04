@@ -12,6 +12,7 @@
 #include "freertos/semphr.h"
 #include "freertos/task.h"
 #include "bsp/esp-bsp.h"
+#include "phone_frame.h"
 #include "phone_lock.h"
 #include "phone_mjpeg.h"
 #include "phone_quick.h"
@@ -117,7 +118,7 @@ void player_task(void *)
             due = esp_timer_get_time();         /* far behind (the card was slow): do not hurry to catch up */
         }
         /* the stride of the decoded picture is its width rounded up to 16 pixels */
-        if (bsp_display_lock(50)) {
+        if (phone_frame_lock(50)) {
             if (s_img && !s_stop) {
                 lv_image_dsc_t &d = s_dsc[back];
                 d = {};

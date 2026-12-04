@@ -30,6 +30,7 @@
 #include "usb/usb_host.h"
 #include "usb/uvc_host.h"
 #include "bsp/esp-bsp.h"
+#include "phone_frame.h"
 #include "lvgl.h"
 #include "esp_brookesia.hpp"
 #ifdef ESP_UTILS_LOG_TAG
@@ -357,8 +358,7 @@ void worker(void *)
                     op.rotation_angle = turned ? PPA_SRM_ROTATION_ANGLE_90 : PPA_SRM_ROTATION_ANGLE_0;
                     op.scale_x = steps / 16.0f;
                     op.scale_y = steps / 16.0f;
-                    op.mode = PPA_TRANS_MODE_BLOCKING;
-                    if (ppa_do_scale_rotate_mirror(ppa, &op) == ESP_OK && bsp_display_lock(50)) {
+                    if (phone_ppa_srm(ppa, &op) == ESP_OK && phone_frame_lock(50)) {
                         if (s_img && !s_stop) {
                             fill_dsc(s_dsc[back], s_out[back], out_w, out_h);
                             lv_image_set_src(s_img, &s_dsc[back]);

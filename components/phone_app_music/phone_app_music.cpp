@@ -36,6 +36,7 @@
 #include "freertos/FreeRTOS.h"
 #include "freertos/task.h"
 #include "bsp/esp-bsp.h"
+#include "phone_frame.h"
 #include "lvgl.h"
 #include "esp_brookesia.hpp"
 #ifdef ESP_UTILS_LOG_TAG
@@ -241,8 +242,7 @@ bool load_cover(const std::string &path, int slot)
         op.rotation_angle = PPA_SRM_ROTATION_ANGLE_0;
         op.scale_x = steps / 16.0f;
         op.scale_y = steps / 16.0f;
-        op.mode = PPA_TRANS_MODE_BLOCKING;
-        ok = out > 0 && out <= ART && ppa_do_scale_rotate_mirror(ppa, &op) == ESP_OK;
+        ok = out > 0 && out <= ART && phone_ppa_srm(ppa, &op) == ESP_OK;
         s_cover_side[slot] = out;
     }
 done:

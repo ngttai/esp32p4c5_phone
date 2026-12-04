@@ -28,6 +28,7 @@
 #include "freertos/semphr.h"
 #include "freertos/task.h"
 #include "bsp/esp-bsp.h"
+#include "phone_frame.h"
 #include "lvgl.h"
 #include "esp_brookesia.hpp"
 #ifdef ESP_UTILS_LOG_TAG
@@ -226,8 +227,7 @@ bool scale_block(const Picture &pic, int block_w, int block_h, int steps, uint8_
     op.rotation_angle = PPA_SRM_ROTATION_ANGLE_0;
     op.scale_x = steps / 16.0f;
     op.scale_y = steps / 16.0f;
-    op.mode = PPA_TRANS_MODE_BLOCKING;
-    return ppa_do_scale_rotate_mirror(s_ppa, &op) == ESP_OK;
+    return phone_ppa_srm(s_ppa, &op) == ESP_OK;
 }
 
 void fill_dsc(lv_image_dsc_t &dsc, const uint8_t *data, int w, int h)
@@ -330,7 +330,7 @@ void worker(void *)
         s_made++;
         bool done = false;
         while (!done && !s_stop) {
-            if (bsp_display_lock(50)) {
+            if (phone_frame_lock(50)) {
                 Item &it = s_items[i];
                 if (near_screen(i, KEEP_ROWS)) {                /* the grid may have moved meanwhile */
                     it.thumb = thumb;

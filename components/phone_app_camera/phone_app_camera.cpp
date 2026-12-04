@@ -38,6 +38,7 @@
 #include "freertos/task.h"
 #include "linux/videodev2.h"
 #include "bsp/esp-bsp.h"
+#include "phone_frame.h"
 #include "lvgl.h"
 #include "esp_brookesia.hpp"
 #ifdef ESP_UTILS_LOG_TAG
@@ -207,8 +208,7 @@ bool render_preview(ppa_client_handle_t ppa, const Frame &f, const void *frame, 
     op.scale_x = f.scale;
     op.scale_y = f.scale;
     op.mirror_x = MIRROR_X;
-    op.mode = PPA_TRANS_MODE_BLOCKING;
-    return ppa_do_scale_rotate_mirror(ppa, &op) == ESP_OK;
+    return phone_ppa_srm(ppa, &op) == ESP_OK;
 }
 
 /* Next free photo path: named after the clock when it is set, numbered otherwise */
@@ -267,8 +267,7 @@ void make_thumb(ppa_client_handle_t ppa, const uint8_t *photo, int w, int h)
     op.out.srm_cm = PHONE_PX_PPA;
     op.scale_x = steps / 16.0f;
     op.scale_y = steps / 16.0f;
-    op.mode = PPA_TRANS_MODE_BLOCKING;
-    if (ppa_do_scale_rotate_mirror(ppa, &op) == ESP_OK) {
+    if (phone_ppa_srm(ppa, &op) == ESP_OK) {
         s_thumb_side = out;
     }
 }
@@ -316,7 +315,6 @@ int take_photo(ppa_client_handle_t ppa, const Frame &f, const void *frame, uint8
         op.scale_x = 1.0f;
         op.scale_y = 1.0f;
         op.mirror_x = MIRROR_X;
-        op.mode = PPA_TRANS_MODE_BLOCKING;
 
         jpeg_encode_cfg_t cfg = {};
         cfg.width = w;
@@ -324,7 +322,7 @@ int take_photo(ppa_client_handle_t ppa, const Frame &f, const void *frame, uint8
         cfg.src_type = JPEG_ENCODE_IN_FORMAT_RGB565;
         cfg.sub_sample = JPEG_DOWN_SAMPLING_YUV422;
         uint32_t len = 0;
-        bool encoded = ppa_do_scale_rotate_mirror(ppa, &op) == ESP_OK;
+        bool encoded = phone_ppa_srm(ppa, &op) == ESP_OK;
         if (encoded) {
             encoded = false;
             for (const int q : JPEG_QUALITIES) {
@@ -498,7 +496,6 @@ bool video_frame(ppa_client_handle_t ppa, const Frame &f, const void *frame, Rec
     op.scale_x = scale;
     op.scale_y = scale;
     op.mirror_x = MIRROR_X;
-    op.mode = PPA_TRANS_MODE_BLOCKING;
 
     jpeg_encode_cfg_t cfg = {};
     cfg.width = VIDEO_W;
@@ -508,7 +505,7 @@ bool video_frame(ppa_client_handle_t ppa, const Frame &f, const void *frame, Rec
     cfg.image_quality = 70;
     uint32_t len = 0;
     const int64_t t0 = esp_timer_get_time();
-    const bool scaled = ppa_do_scale_rotate_mirror(ppa, &op) == ESP_OK;
+    const bool scaled = phone_ppa_srm(ppa, &op) == ESP_OK;
     const int64_t t1 = esp_timer_get_time();
     if (!scaled ||
             jpeg_encoder_process(s_video.enc, &cfg, s_video.frame, VIDEO_W * VIDEO_H * 2, s_jpg, s_jpg_size, &len) !=
@@ -716,7 +713,7 @@ bool camera_session()
             video_stop(RESULT_SAVED);
         }
         if (render_preview(ppa, f, frame, s_preview[back])) {
-            if (bsp_display_lock(50)) {
+            if (phone_frame_lock(50)) {
                 if (s_img && !s_stop) {
                     lv_image_set_src(s_img, &s_dsc[back]);
                     back ^= 1;
@@ -1159,8 +1156,7 @@ bool load_view()
             op.out.srm_cm = PHONE_PX_PPA;
             op.scale_x = steps / 16.0f;
             op.scale_y = steps / 16.0f;
-            op.mode = PPA_TRANS_MODE_BLOCKING;
-            ok = ppa_do_scale_rotate_mirror(ppa, &op) == ESP_OK;
+            ok = phone_ppa_srm(ppa, &op) == ESP_OK;
         }
         if (ok) {
             s_view_dsc = {};

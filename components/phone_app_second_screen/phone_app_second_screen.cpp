@@ -30,6 +30,7 @@
 #include "class/hid/hid_device.h"
 #include "class/vendor/vendor_device.h"
 #include "bsp/esp-bsp.h"
+#include "phone_frame.h"
 #include "lvgl.h"
 #include "esp_brookesia.hpp"
 #ifdef ESP_UTILS_LOG_TAG
@@ -254,14 +255,13 @@ void decode_task(void *)
             op.rotation_angle = LANDSCAPE_ROTATION;
             op.scale_x = 1.0f;
             op.scale_y = 1.0f;
-            op.mode = PPA_TRANS_MODE_BLOCKING;
             ok = jpeg_decoder_process(s_dec, &cfg, s_in[in], s_ready_len, s_turn, s_turn_size, &len) == ESP_OK &&
-                 ppa_do_scale_rotate_mirror(s_ppa, &op) == ESP_OK;
+                 phone_ppa_srm(s_ppa, &op) == ESP_OK;
         } else if (ok) {
             ok = jpeg_decoder_process(s_dec, &cfg, s_in[in], s_ready_len, s_out[back], s_out_size, &len) == ESP_OK;
         }
         if (ok) {
-            if (bsp_display_lock(50)) {
+            if (phone_frame_lock(50)) {
                 if (s_img && s_decode_run) {
                     lv_image_set_src(s_img, &s_dsc[back]);
                     back ^= 1;
