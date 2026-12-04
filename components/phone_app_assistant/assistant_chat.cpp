@@ -333,10 +333,52 @@ void play_task(void *)
         dec = nullptr;
     }
     int volume = -1;
+    /* Jitter buffer: the answer arrives in packets whose spacing varies (4G more than Wi-Fi). Played as they come,
+     * every late packet left the speaker silent (the answer sounded choppy). So PREBUF_PACKETS are waited for
+     * (at most PREBUF_MAX_MS) before the answer starts and again after the speaker ran dry. out_end is where the
+     * audio handed to the speaker ends, on esp_timer time; the I2S DMA adds up to 90 ms, so gaps are estimates. */
+    constexpr int PREBUF_PACKETS = 4;                // 4 x 60 ms
+    constexpr int64_t PREBUF_MAX_US = 400 * 1000;
+    constexpr int64_t ANSWER_END_US = 1000 * 1000;   // nothing to play for this long: the answer is over
+    bool buffering = true;
+    bool in_answer = false;
+    int64_t out_end = 0;
+    int64_t played_us = 0, gap_us = 0, gap_max_us = 0, first_wait_us = -1;
+    int gaps = 0;
     while (s_player_run) {
         Packet p;
         if (xQueueReceive(s_audio, &p, pdMS_TO_TICKS(100)) != pdPASS) {
+            if (in_answer && esp_timer_get_time() - out_end > ANSWER_END_US) {
+                ESP_LOGI(TAG, "answer played: %lld ms, start buffer %lld ms, speaker ran dry %d times (%lld ms, longest %lld ms)",
+                         played_us / 1000, first_wait_us / 1000, gaps, gap_us / 1000, gap_max_us / 1000);
+                in_answer = false;
+                buffering = true;
+                played_us = gap_us = gap_max_us = 0;
+                first_wait_us = -1;
+                gaps = 0;
+            }
             continue;
+        }
+        int64_t now = esp_timer_get_time();
+        if (in_answer && now > out_end) {
+            /* the speaker had nothing left before this packet came */
+            const int64_t gap = now - out_end;
+            gaps++;
+            gap_us += gap;
+            gap_max_us = std::max(gap_max_us, gap);
+            buffering = true;
+        }
+        if (buffering) {
+            const int64_t t0 = now;
+            while (s_player_run && uxQueueMessagesWaiting(s_audio) < PREBUF_PACKETS - 1 &&
+                   esp_timer_get_time() - t0 < PREBUF_MAX_US) {
+                vTaskDelay(pdMS_TO_TICKS(10));
+            }
+            now = esp_timer_get_time();
+            if (first_wait_us < 0) {
+                first_wait_us = now - t0;
+            }
+            buffering = false;
         }
         if (dec) {
             esp_audio_dec_in_raw_t raw = {};
@@ -354,7 +396,12 @@ void play_task(void *)
                         volume = v;
                         esp_codec_dev_set_out_vol(s_spk, v);
                     }
-                    spk_write(reinterpret_cast<const int16_t *>(pcm), out.decoded_size / sizeof(int16_t));
+                    const int n = out.decoded_size / sizeof(int16_t);
+                    const int64_t dur = static_cast<int64_t>(n) * 1000000 / RATE;
+                    out_end = std::max(out_end, now) + dur;
+                    played_us += dur;
+                    in_answer = true;
+                    spk_write(reinterpret_cast<const int16_t *>(pcm), n);
                 } else {
                     volume = -1;
                 }
