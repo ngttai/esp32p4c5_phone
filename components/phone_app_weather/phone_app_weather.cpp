@@ -1,14 +1,15 @@
 /*
- * Weather app: current conditions and a 7-day forecast for a city picked from a list (a text file on the
- * card, phone_weather_cities.h; more are found by name with open-meteo geocoding), or for the
- * current location.
+ * Weather app: current conditions, details, the next 24 hours and a 7-day forecast for a city picked from a
+ * list (a text file on the card, phone_weather_cities.h; more are found by name with open-meteo geocoding),
+ * or for the current location.
  *
  * Data comes from the open-meteo.com forecast API (HTTPS, no key). The current location comes from
  * beaconDB (an open location service, API of the former Mozilla Location Service): the nearby Wi-Fi
  * networks when it knows them, else the IP address, which it falls back to by itself. Its name comes
  * from BigDataCloud's free reverse geocoding for client apps (no key). The request runs in a short
  * task that never touches the UI: it fills a result that the LVGL timer picks up.
- * The weather icons are drawn with plain LVGL objects, so there is no image or icon font.
+ * The air quality (air-quality-api.open-meteo.com) is only asked when its tile is touched, in a task of its own.
+ * Weather icons: Meteocons by Bas Milius (MIT, meteocons/LICENSE), made into C arrays by tools/gen_meteocons.py.
  * Behind the page a short loop of the sky in this weather plays when the card has it
  * (phone_weather_bg.cpp); the cards are see-through then.
  */
@@ -20,7 +21,9 @@
 #include <cstring>
 #include <ctime>
 #include "cJSON.h"
+#include "esp_app_desc.h"
 #include "esp_crt_bundle.h"
+#include "esp_heap_caps.h"
 #include "esp_http_client.h"
 #include "esp_event.h"
 #include "esp_log.h"
@@ -47,6 +50,7 @@
 #include "phone_weather_bg.h"
 #include "phone_weather_cities.h"
 #include "phone_app_weather.hpp"
+#include "meteocons.h"
 
 #define APP_NAME "Thời tiết"
 
@@ -61,18 +65,23 @@ namespace {
 const char *TAG = "ph.weather";
 
 constexpr int DAYS = 7;
+constexpr int HOURS = 24;
 constexpr int REFRESH_S = 15 * 60;          // data older than this is fetched again when the app is shown
-constexpr size_t BODY_MAX = 8192;
+constexpr int AQI_REFRESH_S = 60 * 60;      // the air quality is asked again (on a touch) after this
+constexpr size_t BODY_MAX = 16 * 1024;      // the forecast is about 2.3 KB (24 hours, 7 days), BigDataCloud more; PSRAM
+constexpr size_t AQI_BODY_MAX = 2048;
+constexpr uint32_t FETCH_STACK = 8192;
 
 constexpr uint32_t COLOR_BG = 0x101418;
 constexpr uint32_t COLOR_CARD = 0x1E252C;
 constexpr uint32_t COLOR_SUB = 0x9AA5B1;
 constexpr uint32_t COLOR_ACCENT = 0x2F80ED;
-constexpr uint32_t COLOR_SUN = 0xFFC83D;
-constexpr uint32_t COLOR_MOON = 0xDCE3F0;
-constexpr uint32_t COLOR_CLOUD = 0xE8EDF3;
-constexpr uint32_t COLOR_CLOUD_DARK = 0x9AA5B1;
 constexpr uint32_t COLOR_RAIN = 0x4DA3FF;
+constexpr uint32_t COLOR_COLD = 0x4DA3FF;   // the left end of the temperature bars
+constexpr uint32_t COLOR_WARM = 0xFFC83D;   // the right end
+constexpr lv_opa_t TRACK_OPA = LV_OPA_20;   // the white track of a bar: seen on the solid and the see-through card
+
+const char *const DASH = "\xE2\x80\x93";     // "–": a value the API did not give (the phone fonts have it)
 constexpr lv_opa_t CARD_OPA_ON_BG = 115;         // black cards over the moving background (45 %)
 constexpr uint32_t COLOR_SUB_ON_BG = 0xE2E8F0;   // grey text is lost on a bright sky: near white there
 constexpr lv_opa_t SUB_OPA_ON_BG = LV_OPA_80;
@@ -131,15 +140,29 @@ enum Kind { K_CLEAR, K_PARTLY, K_CLOUDY, K_FOG, K_RAIN, K_STORM, K_SNOW };
 
 struct Day {
     char date[11];          // YYYY-MM-DD
-    int code;
+    int code;               // WMO, -1 unknown
     int tmin, tmax;
-    int rain;               // probability of precipitation, %
+    int rain;               // probability of precipitation, %, -1 unknown
+};
+
+struct Hour {
+    int8_t hour;            // 0..23, local time of the place
+    bool is_day;
+    int16_t temp;
+    int16_t code;
+    int16_t rain;           // probability of precipitation, %, -1 unknown
 };
 
 struct Weather {
     Place place;
+    char lat[12], lon[12];  // where it was asked (the current location moves): the air quality is asked there
     int temp, feels, humidity, wind, code;
     bool is_day;
+    /* details: NAN (or -1 for the integers) when the API did not give them */
+    double uv, pressure, visibility, dew, precip;
+    int wind_dir, cloud;    // degrees the wind comes from; cloud cover %
+    int hours;
+    Hour hour[HOURS];
     int days;
     Day day[DAYS];
     time_t fetched;
@@ -169,6 +192,25 @@ bool s_wait_net;            // offline at the last try: fetch as soon as the net
 int s_del_idx = -1;         // the city whose delete is armed (long press), until s_del_until
 uint32_t s_del_until;
 
+/* Air quality: asked only when its tile is touched, kept AQI_REFRESH_S for the same place */
+struct Aqi {
+    Place place;
+    char lat[12], lon[12];  // where it was asked
+    int aqi;                // US AQI, -1 unknown
+    double pm25, pm10;      // µg/m³, NAN unknown
+    time_t fetched;
+};
+Aqi s_aqi;                  // shown
+bool s_have_aqi;
+bool s_aqi_failed;          // the last request failed: the tile says so
+Aqi s_aqi_new;              // written by aqi_task while busy
+std::atomic<int> s_aqi_fetch{F_IDLE};
+lv_obj_t *s_aqi_box;        // the tile while it exists
+lv_obj_t *s_aqi_val;
+lv_obj_t *s_aqi_sub;
+
+lv_point_precise_t s_arrow[5];      // the wind arrow (lv_line keeps the address)
+
 /* city search (open-meteo geocoding): the search task fills the hits while S_BUSY */
 struct Hit {
     WxCity c;
@@ -185,6 +227,9 @@ std::atomic<int> s_searching{F_IDLE};
 
 Kind code_kind(int code)
 {
+    if (code < 0) {
+        return K_CLOUDY;    // not known: a neutral sky
+    }
     if (code == 0 || code == 1) {
         return K_CLEAR;
     }
@@ -256,71 +301,67 @@ const char *code_text(int code)
     }
 }
 
-/* ---- icons made of LVGL objects ---- */
-
-lv_obj_t *shape(lv_obj_t *parent, int x, int y, int w, int h, uint32_t color, int radius = LV_RADIUS_CIRCLE)
+/* Meteocons icon of a WMO code; day or night where the icon has both */
+meteo_icon_t meteo_icon(int code, bool day)
 {
-    lv_obj_t *o = lv_obj_create(parent);
-    lv_obj_remove_style_all(o);
-    lv_obj_set_pos(o, x, y);
-    lv_obj_set_size(o, w, h);
-    lv_obj_set_style_radius(o, radius, 0);
-    lv_obj_set_style_bg_opa(o, LV_OPA_COVER, 0);
-    lv_obj_set_style_bg_color(o, lv_color_hex(color), 0);
-    lv_obj_remove_flag(o, static_cast<lv_obj_flag_t>(LV_OBJ_FLAG_CLICKABLE | LV_OBJ_FLAG_SCROLLABLE));
-    return o;
-}
-
-/* Cloud of width w with its top-left corner at (x, y) */
-void cloud(lv_obj_t *p, int x, int y, int w, uint32_t color)
-{
-    shape(p, x, y + w * 30 / 100, w, w * 34 / 100, color);                  // base
-    shape(p, x + w * 12 / 100, y + w * 12 / 100, w * 40 / 100, w * 40 / 100, color);
-    shape(p, x + w * 38 / 100, y, w * 50 / 100, w * 50 / 100, color);
-}
-
-/* s x s icon; the parent lays it out */
-lv_obj_t *make_icon(lv_obj_t *parent, Kind kind, bool is_day, int s)
-{
-    lv_obj_t *p = lv_obj_create(parent);
-    lv_obj_remove_style_all(p);
-    lv_obj_set_size(p, s, s);
-    lv_obj_remove_flag(p, static_cast<lv_obj_flag_t>(LV_OBJ_FLAG_CLICKABLE | LV_OBJ_FLAG_SCROLLABLE));
-    const uint32_t disc = is_day ? COLOR_SUN : COLOR_MOON;
-    switch (kind) {
-    case K_CLEAR:
-        shape(p, s * 18 / 100, s * 18 / 100, s * 64 / 100, s * 64 / 100, disc);
-        break;
-    case K_PARTLY:
-        shape(p, s * 42 / 100, s * 8 / 100, s * 50 / 100, s * 50 / 100, disc);
-        cloud(p, s * 4 / 100, s * 34 / 100, s * 78 / 100, COLOR_CLOUD);
-        break;
-    case K_CLOUDY:
-        cloud(p, s * 30 / 100, s * 12 / 100, s * 66 / 100, COLOR_CLOUD_DARK);
-        cloud(p, s * 4 / 100, s * 30 / 100, s * 80 / 100, COLOR_CLOUD);
-        break;
-    case K_FOG:
-        for (int i = 0; i < 4; i++) {
-            shape(p, s * (i % 2 ? 22 : 10) / 100, s * (22 + i * 17) / 100, s * 68 / 100, s * 8 / 100, COLOR_CLOUD_DARK);
-        }
-        break;
-    case K_RAIN:
-    case K_STORM:
-    case K_SNOW:
-        cloud(p, s * 8 / 100, s * 6 / 100, s * 84 / 100, kind == K_STORM ? COLOR_CLOUD_DARK : COLOR_CLOUD);
-        for (int i = 0; i < 3; i++) {
-            const int x = s * (26 + i * 22) / 100;
-            if (kind == K_SNOW) {
-                shape(p, x, s * 72 / 100, s * 10 / 100, s * 10 / 100, 0xFFFFFF);
-            } else if (kind == K_STORM && i == 1) {
-                shape(p, x, s * 64 / 100, s * 8 / 100, s * 30 / 100, COLOR_SUN, 2);     // lightning
-            } else {
-                shape(p, x, s * 68 / 100, s * 6 / 100, s * 20 / 100, COLOR_RAIN);
-            }
-        }
-        break;
+    switch (code) {
+    case 0:
+        return day ? METEO_CLEAR_DAY : METEO_CLEAR_NIGHT;
+    case 1:
+        return day ? METEO_MOSTLY_CLEAR_DAY : METEO_MOSTLY_CLEAR_NIGHT;
+    case 2:
+        return day ? METEO_PARTLY_CLOUDY_DAY : METEO_PARTLY_CLOUDY_NIGHT;
+    case 3:
+        return METEO_OVERCAST;
+    case 45:
+    case 48:
+        return METEO_FOG;
+    case 51:
+    case 53:
+        return METEO_DRIZZLE;
+    case 55:
+        return METEO_EXTREME_DRIZZLE;
+    case 56:
+    case 57:
+    case 66:
+    case 67:
+        return METEO_SLEET;
+    case 61:
+    case 63:
+        return METEO_RAIN;
+    case 65:
+    case 82:
+        return METEO_EXTREME_RAIN;
+    case 71:
+    case 73:
+    case 77:
+        return METEO_SNOW;
+    case 75:
+        return METEO_EXTREME_SNOW;
+    case 80:
+    case 81:
+        return day ? METEO_PARTLY_CLOUDY_DAY_RAIN : METEO_PARTLY_CLOUDY_NIGHT_RAIN;
+    case 85:
+    case 86:
+        return day ? METEO_PARTLY_CLOUDY_DAY_SNOW : METEO_PARTLY_CLOUDY_NIGHT_SNOW;
+    case 95:
+        return day ? METEO_THUNDERSTORMS_DAY_RAIN : METEO_THUNDERSTORMS_NIGHT_RAIN;
+    case 96:
+    case 99:
+        return day ? METEO_THUNDERSTORMS_DAY_HAIL : METEO_THUNDERSTORMS_NIGHT_HAIL;
+    default:
+        return METEO_NOT_AVAILABLE;
     }
-    return p;
+}
+
+/* s x s icon (120 or 56); the parent lays it out */
+lv_obj_t *make_icon(lv_obj_t *parent, int code, bool is_day, int s)
+{
+    lv_obj_t *img = lv_image_create(parent);
+    const meteo_icon_t i = meteo_icon(code, is_day);
+    lv_image_set_src(img, s >= 120 ? &meteocons_120[i] : &meteocons_56[i]);
+    lv_obj_remove_flag(img, static_cast<lv_obj_flag_t>(LV_OBJ_FLAG_CLICKABLE | LV_OBJ_FLAG_SCROLLABLE));
+    return img;
 }
 
 /* ---- data ---- */
@@ -337,6 +378,12 @@ int json_at(const cJSON *arr, int i, int def = 0)
     return cJSON_IsNumber(v) ? static_cast<int>(lround(v->valuedouble)) : def;
 }
 
+double json_num(const cJSON *obj, const char *key)
+{
+    const cJSON *v = cJSON_GetObjectItem(obj, key);
+    return cJSON_IsNumber(v) ? v->valuedouble : NAN;
+}
+
 bool parse(const char *body, Weather &wx)
 {
     cJSON *root = cJSON_Parse(body);
@@ -349,8 +396,16 @@ bool parse(const char *body, Weather &wx)
         wx.feels = json_int(cur, "apparent_temperature");
         wx.humidity = json_int(cur, "relative_humidity_2m");
         wx.wind = json_int(cur, "wind_speed_10m");
-        wx.code = json_int(cur, "weather_code");
+        wx.code = json_int(cur, "weather_code", -1);
         wx.is_day = json_int(cur, "is_day", 1) != 0;
+        wx.uv = json_num(cur, "uv_index");
+        wx.pressure = json_num(cur, "pressure_msl");
+        wx.visibility = json_num(cur, "visibility");
+        wx.dew = json_num(cur, "dew_point_2m");
+        wx.precip = json_num(cur, "precipitation");
+        wx.wind_dir = json_int(cur, "wind_direction_10m", -1);
+        wx.cloud = json_int(cur, "cloud_cover", -1);
+
         const cJSON *codes = cJSON_GetObjectItem(daily, "weather_code");
         const cJSON *tmax = cJSON_GetObjectItem(daily, "temperature_2m_max");
         const cJSON *tmin = cJSON_GetObjectItem(daily, "temperature_2m_min");
@@ -359,10 +414,32 @@ bool parse(const char *body, Weather &wx)
         for (int i = 0; i < wx.days; i++) {
             const cJSON *t = cJSON_GetArrayItem(times, i);
             strlcpy(wx.day[i].date, cJSON_IsString(t) ? t->valuestring : "", sizeof(wx.day[i].date));
-            wx.day[i].code = json_at(codes, i);
+            wx.day[i].code = json_at(codes, i, -1);
             wx.day[i].tmax = json_at(tmax, i);
             wx.day[i].tmin = json_at(tmin, i);
-            wx.day[i].rain = json_at(rain, i);
+            wx.day[i].rain = json_at(rain, i, -1);     /* null for days some models do not cover */
+        }
+
+        /* the next 24 hours, from the current hour: time is "YYYY-MM-DDTHH:MM" in the time zone of the place */
+        const cJSON *hourly = cJSON_GetObjectItem(root, "hourly");
+        const cJSON *htimes = cJSON_GetObjectItem(hourly, "time");
+        const cJSON *htemp = cJSON_GetObjectItem(hourly, "temperature_2m");
+        const cJSON *hcode = cJSON_GetObjectItem(hourly, "weather_code");
+        const cJSON *hrain = cJSON_GetObjectItem(hourly, "precipitation_probability");
+        const cJSON *hday = cJSON_GetObjectItem(hourly, "is_day");
+        const int nh = cJSON_IsArray(htimes) ? cJSON_GetArraySize(htimes) : 0;
+        wx.hours = 0;
+        for (int i = 0; i < nh && wx.hours < HOURS; i++) {
+            const cJSON *t = cJSON_GetArrayItem(htimes, i);
+            if (!cJSON_IsString(t) || strlen(t->valuestring) < 13) {
+                continue;
+            }
+            Hour &h = wx.hour[wx.hours++];
+            h.hour = static_cast<int8_t>(atoi(t->valuestring + 11) % 24);
+            h.temp = static_cast<int16_t>(json_at(htemp, i));
+            h.code = static_cast<int16_t>(json_at(hcode, i, -1));
+            h.rain = static_cast<int16_t>(json_at(hrain, i, -1));
+            h.is_day = json_at(hday, i, 1) != 0;
         }
     }
     cJSON_Delete(root);
@@ -375,8 +452,25 @@ void coord_text(int v, char *out, size_t len)
     wx_coord_text(v, out, len);
 }
 
-/* Body of an HTTPS request into body (BODY_MAX), returns the HTTP status or -1 */
-int http_request(const char *url, const char *post, char *body)
+/* beaconDB asks clients to identify themselves: "KSDIY-Phone/<version> (weather)" */
+const char *user_agent()
+{
+    static char ua[64];
+    if (!ua[0]) {
+        snprintf(ua, sizeof(ua), "KSDIY-Phone/%s (weather)", esp_app_get_description()->version);
+    }
+    return ua;
+}
+
+/* A buffer for an answer: in PSRAM, the internal RAM is kept for the rest */
+char *body_alloc(size_t size)
+{
+    char *p = static_cast<char *>(heap_caps_malloc(size, MALLOC_CAP_SPIRAM));
+    return p ? p : static_cast<char *>(malloc(size));
+}
+
+/* Body of an HTTPS request into body (max bytes with the closing 0), returns the HTTP status or -1 */
+int http_request(const char *url, const char *post, char *body, size_t max = BODY_MAX)
 {
     esp_http_client_config_t cfg = {};
     cfg.url = url;
@@ -384,7 +478,7 @@ int http_request(const char *url, const char *post, char *body)
     cfg.buffer_size = 2048;
     cfg.buffer_size_tx = 1024;      /* the request line alone is over 300 bytes: the default 512 is too small */
     cfg.crt_bundle_attach = esp_crt_bundle_attach;
-    cfg.user_agent = "KSDIY-Phone-Weather/1.0";     /* beaconDB asks clients to identify themselves */
+    cfg.user_agent = user_agent();
     cfg.method = post ? HTTP_METHOD_POST : HTTP_METHOD_GET;
     esp_http_client_handle_t client = esp_http_client_init(&cfg);
     if (!client) {
@@ -403,11 +497,14 @@ int http_request(const char *url, const char *post, char *body)
         esp_http_client_fetch_headers(client);
         size_t len = 0;
         int n;
-        while (len < BODY_MAX - 1 && (n = esp_http_client_read(client, body + len, BODY_MAX - 1 - len)) > 0) {
+        while (len < max - 1 && (n = esp_http_client_read(client, body + len, max - 1 - len)) > 0) {
             len += n;
         }
         body[len] = '\0';
         status = esp_http_client_get_status_code(client);
+        if (len >= max - 1) {
+            ESP_LOGW(TAG, "answer cut at %u bytes", static_cast<unsigned>(len));
+        }
     } else {
         ESP_LOGW(TAG, "request failed: %s", esp_err_to_name(err));
     }
@@ -546,7 +643,7 @@ bool locate(char *body)
 
 void fetch_task(void *)
 {
-    char *body = static_cast<char *>(malloc(BODY_MAX));
+    char *body = body_alloc(BODY_MAX);
     bool ok = false;
     char lat[16], lon[16];
     if (body && s_fetch_city.here) {
@@ -558,23 +655,59 @@ void fetch_task(void *)
         strlcpy(lon, s_fetch_city.c.lon, sizeof(lon));
     }
     if (body && (!s_fetch_city.here || s_here.valid)) {
-        char url[384];
+        char url[640];
         snprintf(url, sizeof(url),
                  "https://api.open-meteo.com/v1/forecast?latitude=%s&longitude=%s"
-                 "&current=temperature_2m,apparent_temperature,relative_humidity_2m,weather_code,wind_speed_10m,is_day"
+                 "&current=temperature_2m,apparent_temperature,relative_humidity_2m,weather_code,wind_speed_10m,is_day,"
+                 "wind_direction_10m,uv_index,pressure_msl,visibility,dew_point_2m,cloud_cover,precipitation"
+                 "&hourly=temperature_2m,weather_code,precipitation_probability,is_day&forecast_hours=%d"
                  "&daily=weather_code,temperature_2m_max,temperature_2m_min,precipitation_probability_max"
-                 "&timezone=auto&forecast_days=%d", lat, lon, DAYS);
+                 "&timezone=auto&forecast_days=%d", lat, lon, HOURS, DAYS);
         const int status = http_request(url, nullptr, body);
         s_new = {};
         s_new.place = s_fetch_city;
+        strlcpy(s_new.lat, lat, sizeof(s_new.lat));
+        strlcpy(s_new.lon, lon, sizeof(s_new.lon));
         ok = status == 200 && parse(body, s_new);
-        if (!ok) {
+        if (ok) {
+            ESP_LOGD(TAG, "forecast: %d hours, %d days", s_new.hours, s_new.days);
+        } else {
             ESP_LOGW(TAG, "bad answer: HTTP %d", status);
         }
     }
     free(body);
     s_new.fetched = time(nullptr);
     s_fetch = ok ? F_DONE : F_FAILED;
+    vTaskDelete(nullptr);
+}
+
+/* The air quality of s_aqi_new's place: US AQI, PM2.5, PM10 */
+void aqi_task(void *)
+{
+    char url[256];
+    snprintf(url, sizeof(url),
+             "https://air-quality-api.open-meteo.com/v1/air-quality?latitude=%s&longitude=%s"
+             "&current=us_aqi,pm2_5,pm10&timezone=auto", s_aqi_new.lat, s_aqi_new.lon);
+    bool ok = false;
+    char *body = body_alloc(AQI_BODY_MAX);
+    if (body) {
+        const int status = http_request(url, nullptr, body, AQI_BODY_MAX);
+        cJSON *root = status == 200 ? cJSON_Parse(body) : nullptr;
+        const cJSON *cur = cJSON_GetObjectItem(root, "current");
+        if (cJSON_IsObject(cur)) {
+            s_aqi_new.aqi = json_int(cur, "us_aqi", -1);
+            s_aqi_new.pm25 = json_num(cur, "pm2_5");
+            s_aqi_new.pm10 = json_num(cur, "pm10");
+            ok = s_aqi_new.aqi >= 0;
+        }
+        if (!ok) {
+            ESP_LOGW(TAG, "no air quality: HTTP %d", status);
+        }
+        cJSON_Delete(root);
+        free(body);
+    }
+    s_aqi_new.fetched = time(nullptr);
+    s_aqi_fetch = ok ? F_DONE : F_FAILED;
     vTaskDelete(nullptr);
 }
 
@@ -594,7 +727,7 @@ void fix_d(char *s)
 /* Cities named like s_query into s_hits (open-meteo geocoding, no key; finds names typed without accents) */
 void search_task(void *)
 {
-    char *body = static_cast<char *>(malloc(BODY_MAX));
+    char *body = body_alloc(BODY_MAX);
     char q[3 * sizeof(s_query)];
     size_t n = 0;
     for (const char *p = s_query; *p && n + 4 < sizeof(q); p++) {
@@ -728,6 +861,11 @@ void set_status(const char *text, const char *short_text = "");
 void start_fetch()
 {
     if (s_fetch == F_BUSY) {
+        /* the city changed while a request runs: on_timer asks again for the new one once it ends */
+        if (!s_have_wx) {
+            show_message(T("Đang tải...", "Loading..."), false);
+            set_status(T("Đang cập nhật...", "Updating..."));
+        }
         return;
     }
     s_wait_net = false;
@@ -745,7 +883,7 @@ void start_fetch()
     if (!s_have_wx) {
         show_message(T("Đang tải...", "Loading..."), false);
     }
-    if (xTaskCreate(fetch_task, "phone_weather", 8192, nullptr, 3, nullptr) != pdPASS) {
+    if (xTaskCreate(fetch_task, "phone_weather", FETCH_STACK, nullptr, 3, nullptr) != pdPASS) {
         s_fetch = F_FAILED;
     }
 }
@@ -775,18 +913,24 @@ void show_message(const char *text, bool with_retry)
     }
 }
 
-/* Day of the week of a YYYY-MM-DD date, 0 = Sunday */
+/* YYYY-MM-DD; false when it is not a date */
+bool parse_date(const char *date, int &y, int &m, int &d)
+{
+    return sscanf(date, "%d-%d-%d", &y, &m, &d) == 3 && m >= 1 && m <= 12 && d >= 1 && d <= 31;
+}
+
+/* Day of the week of a YYYY-MM-DD date, 0 = Sunday, -1 not a date */
 int weekday(const char *date)
 {
     int y = 0, m = 0, d = 0;
-    if (sscanf(date, "%d-%d-%d", &y, &m, &d) != 3) {
-        return 0;
+    if (!parse_date(date, y, m, d)) {
+        return -1;
     }
     static const int t[] = {0, 3, 2, 5, 0, 3, 5, 1, 4, 6, 2, 4};
     if (m < 3) {
         y -= 1;
     }
-    return (y + y / 4 - y / 100 + y / 400 + t[(m - 1) % 12] + d) % 7;
+    return (y + y / 4 - y / 100 + y / 400 + t[m - 1] + d) % 7;
 }
 
 void card_look(bool over_bg)
@@ -826,104 +970,585 @@ void plain_bg()
     card_look(false);
 }
 
-lv_obj_t *stat(lv_obj_t *parent, const char *title, const char *value)
+/* A rounded card that fills the width (solid, or see-through over the background); the caller sets its layout */
+lv_obj_t *card(lv_obj_t *parent)
 {
-    lv_obj_t *box = lv_obj_create(parent);
-    lv_obj_remove_style_all(box);
-    lv_obj_set_height(box, LV_SIZE_CONTENT);
+    lv_obj_t *c = lv_obj_create(parent);
+    lv_obj_remove_style_all(c);
+    lv_obj_set_size(c, LV_PCT(100), LV_SIZE_CONTENT);
+    lv_obj_add_style(c, &s_card, 0);
+    lv_obj_set_style_radius(c, 16, 0);
+    lv_obj_remove_flag(c, static_cast<lv_obj_flag_t>(LV_OBJ_FLAG_CLICKABLE | LV_OBJ_FLAG_SCROLLABLE));
+    return c;
+}
+
+/* A section of the page: a small title, then what the caller puts in the returned column */
+lv_obj_t *section(const char *title)
+{
+    lv_obj_t *sec = lv_obj_create(s_content);
+    lv_obj_remove_style_all(sec);
+    lv_obj_set_size(sec, LV_PCT(100), LV_SIZE_CONTENT);
+    lv_obj_set_flex_flow(sec, LV_FLEX_FLOW_COLUMN);
+    lv_obj_set_style_pad_row(sec, 8, 0);
+    lv_obj_remove_flag(sec, static_cast<lv_obj_flag_t>(LV_OBJ_FLAG_CLICKABLE | LV_OBJ_FLAG_SCROLLABLE));
+    lv_obj_t *l = lv_label_create(sec);
+    lv_obj_add_style(l, &s_sub, 0);
+    lv_obj_set_style_text_font(l, phone_font_by_size(16), 0);
+    lv_obj_set_style_pad_left(l, 4, 0);
+    lv_label_set_text(l, title);
+    return sec;
+}
+
+/* A row of the details grid: its 3 tiles share the width (3 x 142 px on the 480 px screen) */
+lv_obj_t *tile_row(lv_obj_t *parent)
+{
+    lv_obj_t *r = lv_obj_create(parent);
+    lv_obj_remove_style_all(r);
+    lv_obj_set_size(r, LV_PCT(100), LV_SIZE_CONTENT);
+    lv_obj_set_flex_flow(r, LV_FLEX_FLOW_ROW);
+    lv_obj_set_style_pad_column(r, 10, 0);
+    lv_obj_remove_flag(r, static_cast<lv_obj_flag_t>(LV_OBJ_FLAG_CLICKABLE | LV_OBJ_FLAG_SCROLLABLE));
+    return r;
+}
+
+/* A details tile: small title over the value, which wraps in the narrow tile. Returns the value label. */
+lv_obj_t *tile(lv_obj_t *row, const char *title, const char *value)
+{
+    lv_obj_t *box = card(row);
+    lv_obj_set_width(box, 0);
     lv_obj_set_flex_grow(box, 1);
+    lv_obj_set_style_pad_all(box, 12, 0);
     lv_obj_set_flex_flow(box, LV_FLEX_FLOW_COLUMN);
-    lv_obj_set_flex_align(box, LV_FLEX_ALIGN_START, LV_FLEX_ALIGN_CENTER, LV_FLEX_ALIGN_CENTER);
-    lv_obj_set_style_pad_row(box, 2, 0);
+    lv_obj_set_style_pad_row(box, 4, 0);
     lv_obj_t *t = lv_label_create(box);
     lv_obj_add_style(t, &s_sub, 0);
     lv_obj_set_style_text_font(t, phone_font_by_size(16), 0);
+    lv_obj_set_width(t, LV_PCT(100));
+    lv_label_set_long_mode(t, LV_LABEL_LONG_MODE_DOTS);
+    lv_obj_set_height(t, lv_font_get_line_height(phone_font_by_size(16)));      /* one line: dots */
     lv_label_set_text(t, title);
     lv_obj_t *v = lv_label_create(box);
+    lv_obj_set_width(v, LV_PCT(100));
+    lv_label_set_long_mode(v, LV_LABEL_LONG_MODE_WRAP);
     lv_label_set_text(v, value);
-    return box;
+    return v;
 }
 
-void show_weather()
+/* The tiles of a row are as high as the highest one: a value that wrapped makes its row taller */
+void even_rows(lv_obj_t *grid)
 {
-    static const char *const days_vi[] = {"CN", "T2", "T3", "T4", "T5", "T6", "T7"};
-    static const char *const days_en[] = {"Sun", "Mon", "Tue", "Wed", "Thu", "Fri", "Sat"};
-    const Weather &wx = s_wx;
-    lv_obj_clean(s_content);
-    show_bg(wx);
+    lv_obj_update_layout(grid);
+    const uint32_t rows = lv_obj_get_child_count(grid);
+    for (uint32_t r = 0; r < rows; r++) {
+        lv_obj_t *row = lv_obj_get_child(grid, r);
+        const uint32_t n = lv_obj_get_child_count(row);
+        int32_t h = 0;
+        for (uint32_t i = 0; i < n; i++) {
+            h = LV_MAX(h, lv_obj_get_height(lv_obj_get_child(row, i)));
+        }
+        for (uint32_t i = 0; i < n; i++) {
+            lv_obj_set_height(lv_obj_get_child(row, i), h);
+        }
+    }
+}
 
-    /* now: icon, temperature, description */
+/* 8 points of the compass, of the direction the wind comes from */
+const char *compass(int deg)
+{
+    static const char *const vi[] = {"B", "ĐB", "Đ", "ĐN", "N", "TN", "T", "TB"};
+    static const char *const en[] = {"N", "NE", "E", "SE", "S", "SW", "W", "NW"};
+    const int i = ((deg % 360 + 360) % 360 * 2 + 45) / 90 % 8;
+    return phone_lang_get() == PHONE_LANG_VI ? vi[i] : en[i];
+}
+
+/* An arrow in a 26 x 26 box, pointing where the wind goes (from = the meteorological direction); drawn with
+   a line, not a glyph: the phone fonts have no arrows */
+void wind_arrow(lv_obj_t *parent, int from)
+{
+    const double a = (from + 180) * M_PI / 180.0;
+    const double vx = sin(a), vy = -cos(a);         /* screen: y goes down, north is up */
+    const double c = 13, r = 11, h = 7;
+    const double tx = c + vx * r, ty = c + vy * r;
+    auto pt = [](lv_point_precise_t &p, double x, double y) {
+        p.x = static_cast<lv_value_precise_t>(lround(x));
+        p.y = static_cast<lv_value_precise_t>(lround(y));
+    };
+    const double w = 0.6;                           /* the half angle of the head, radians */
+    pt(s_arrow[0], c - vx * r, c - vy * r);
+    pt(s_arrow[1], tx, ty);
+    pt(s_arrow[2], tx - h * (vx * cos(w) - vy * sin(w)), ty - h * (vx * sin(w) + vy * cos(w)));
+    pt(s_arrow[3], tx, ty);
+    pt(s_arrow[4], tx - h * (vx * cos(-w) - vy * sin(-w)), ty - h * (vx * sin(-w) + vy * cos(-w)));
+    lv_obj_t *line = lv_line_create(parent);
+    lv_obj_set_size(line, 26, 26);
+    lv_line_set_points(line, s_arrow, 5);
+    lv_obj_set_style_line_width(line, 3, 0);
+    lv_obj_set_style_line_color(line, lv_color_hex(COLOR_RAIN), 0);
+    lv_obj_set_style_line_rounded(line, true, 0);
+}
+
+const char *uv_level(double uv)
+{
+    if (uv < 3) {
+        return T("Thấp", "Low");
+    }
+    if (uv < 6) {
+        return T("Vừa", "Moderate");
+    }
+    if (uv < 8) {
+        return T("Cao", "High");
+    }
+    if (uv < 11) {
+        return T("Rất cao", "Very high");
+    }
+    return T("Cực cao", "Extreme");
+}
+
+/* ---- air quality ---- */
+
+struct AqiLevel {
+    int max;
+    uint32_t bg;
+    bool dark_text;
+    const char *vi, *en;
+};
+
+const AqiLevel AQI_LEVELS[] = {
+    {50, 0x3BB54A, true, "Tốt", "Good"},
+    {100, 0xF5D33B, true, "Trung bình", "Moderate"},
+    {150, 0xF28C28, true, "Kém với nhóm nhạy cảm", "Unhealthy for sensitive groups"},
+    {200, 0xE53935, false, "Xấu", "Unhealthy"},
+    {300, 0x8F3F97, false, "Rất xấu", "Very unhealthy"},
+    {100000, 0x7E0023, false, "Nguy hại", "Hazardous"},
+};
+
+const AqiLevel &aqi_level(int aqi)
+{
+    for (const AqiLevel &l : AQI_LEVELS) {
+        if (aqi <= l.max) {
+            return l;
+        }
+    }
+    return AQI_LEVELS[sizeof(AQI_LEVELS) / sizeof(AQI_LEVELS[0]) - 1];
+}
+
+/* Two places (degrees as text) less than about 5 km apart: the current location moves a little at each lookup */
+bool near_place(const char *lat0, const char *lon0, const char *lat1, const char *lon1)
+{
+    int a0, o0, a1, o1;
+    return wx_coord_parse(lat0, 90, a0) && wx_coord_parse(lon0, 180, o0) && wx_coord_parse(lat1, 90, a1) &&
+           wx_coord_parse(lon1, 180, o1) && abs(a0 - a1) < 500 && abs(o0 - o1) < 500;
+}
+
+/* The air quality held is for the place shown and not too old */
+bool aqi_fresh()
+{
+    return s_have_aqi && s_have_wx && same_place(s_aqi.place, s_wx.place) &&
+           time(nullptr) - s_aqi.fetched < AQI_REFRESH_S && near_place(s_aqi.lat, s_aqi.lon, s_wx.lat, s_wx.lon);
+}
+
+/* The AQI tile shows what is known: nothing yet (touch to load), loading, the level, or a failure.
+   With a level it takes the colour of the level; else it is a card like the others. */
+void aqi_fill()
+{
+    if (!s_aqi_box) {
+        return;
+    }
+    const AqiLevel *lv = nullptr;
+    if (s_aqi_fetch == F_BUSY) {
+        lv_label_set_text(s_aqi_val, "...");
+        lv_label_set_text(s_aqi_sub, T("Đang tải...", "Loading..."));
+    } else if (aqi_fresh()) {
+        lv = &aqi_level(s_aqi.aqi);
+        lv_label_set_text_fmt(s_aqi_val, "%d  %s", s_aqi.aqi, phone_lang_get() == PHONE_LANG_VI ? lv->vi : lv->en);
+        char pm25[12], pm10[12];
+        if (std::isnan(s_aqi.pm25)) {
+            strlcpy(pm25, DASH, sizeof(pm25));
+        } else {
+            snprintf(pm25, sizeof(pm25), "%.0f", s_aqi.pm25);
+        }
+        if (std::isnan(s_aqi.pm10)) {
+            strlcpy(pm10, DASH, sizeof(pm10));
+        } else {
+            snprintf(pm10, sizeof(pm10), "%.0f", s_aqi.pm10);
+        }
+        struct tm tm;
+        localtime_r(&s_aqi.fetched, &tm);
+        lv_label_set_text_fmt(s_aqi_sub, "PM2.5 %s · PM10 %s µg/m³ · %02d:%02d", pm25, pm10, tm.tm_hour, tm.tm_min);
+    } else if (s_aqi_failed) {
+        lv_label_set_text(s_aqi_val, DASH);
+        lv_label_set_text(s_aqi_sub, T("Không tải được, chạm để thử lại", "Could not load, touch to retry"));
+    } else {
+        lv_label_set_text(s_aqi_val, T("Chạm để xem", "Touch to see"));
+        lv_label_set_text(s_aqi_sub, T("Chỉ số US AQI, bụi PM2.5 và PM10", "US AQI, PM2.5 and PM10 dust"));
+    }
+    lv_obj_t *title = lv_obj_get_child(s_aqi_box, 0);
+    if (lv) {
+        lv_obj_set_style_bg_color(s_aqi_box, lv_color_hex(lv->bg), 0);
+        lv_obj_set_style_bg_opa(s_aqi_box, LV_OPA_COVER, 0);
+        const lv_color_t fg = lv->dark_text ? lv_color_hex(COLOR_BG) : lv_color_white();
+        for (lv_obj_t *l : {title, s_aqi_val, s_aqi_sub}) {
+            lv_obj_set_style_text_color(l, fg, 0);
+            lv_obj_set_style_text_opa(l, LV_OPA_COVER, 0);
+        }
+    } else {
+        /* back to the look of the cards (s_card, s_sub) */
+        lv_obj_remove_local_style_prop(s_aqi_box, LV_STYLE_BG_COLOR, 0);
+        lv_obj_remove_local_style_prop(s_aqi_box, LV_STYLE_BG_OPA, 0);
+        for (lv_obj_t *l : {title, s_aqi_val, s_aqi_sub}) {
+            lv_obj_remove_local_style_prop(l, LV_STYLE_TEXT_COLOR, 0);
+            lv_obj_remove_local_style_prop(l, LV_STYLE_TEXT_OPA, 0);
+        }
+    }
+}
+
+/* Touch on the AQI tile: one request at a time, none while the held value is fresh */
+void on_aqi_click(lv_event_t *)
+{
+    if (s_aqi_fetch != F_IDLE || !s_have_wx || aqi_fresh()) {
+        return;
+    }
+    if (!phone_net_online()) {
+        s_aqi_failed = true;
+        aqi_fill();
+        lv_label_set_text(s_aqi_sub, T("Chưa có Internet (Wi-Fi hoặc 4G)", "No Internet (Wi-Fi or 4G)"));
+        return;
+    }
+    s_aqi_new = {};
+    s_aqi_new.place = s_wx.place;
+    strlcpy(s_aqi_new.lat, s_wx.lat, sizeof(s_aqi_new.lat));
+    strlcpy(s_aqi_new.lon, s_wx.lon, sizeof(s_aqi_new.lon));
+    s_aqi_failed = false;
+    s_aqi_fetch = F_BUSY;
+    if (xTaskCreate(aqi_task, "phone_wx_aqi", FETCH_STACK, nullptr, 3, nullptr) != pdPASS) {
+        s_aqi_fetch = F_FAILED;
+    }
+    aqi_fill();
+}
+
+void aqi_tile(lv_obj_t *parent)
+{
+    lv_obj_t *box = card(parent);
+    s_aqi_box = box;
+    lv_obj_set_style_pad_all(box, 14, 0);
+    lv_obj_set_flex_flow(box, LV_FLEX_FLOW_COLUMN);
+    lv_obj_set_style_pad_row(box, 4, 0);
+    lv_obj_add_flag(box, LV_OBJ_FLAG_CLICKABLE);
+    lv_obj_set_style_bg_opa(box, LV_OPA_80, LV_STATE_PRESSED);
+    lv_obj_add_event_cb(box, on_aqi_click, LV_EVENT_CLICKED, nullptr);
+    lv_obj_add_event_cb(box, [](lv_event_t *) {
+        s_aqi_box = s_aqi_val = s_aqi_sub = nullptr;
+    }, LV_EVENT_DELETE, nullptr);
+    lv_obj_t *t = lv_label_create(box);
+    lv_obj_add_style(t, &s_sub, 0);
+    lv_obj_set_style_text_font(t, phone_font_by_size(16), 0);
+    lv_label_set_text(t, T("Chất lượng không khí", "Air quality"));
+    s_aqi_val = lv_label_create(box);
+    lv_obj_set_width(s_aqi_val, LV_PCT(100));
+    lv_label_set_long_mode(s_aqi_val, LV_LABEL_LONG_MODE_WRAP);
+    lv_obj_set_style_text_font(s_aqi_val, phone_font_by_size(24), 0);
+    s_aqi_sub = lv_label_create(box);
+    lv_obj_add_style(s_aqi_sub, &s_sub, 0);
+    lv_obj_set_width(s_aqi_sub, LV_PCT(100));
+    lv_label_set_long_mode(s_aqi_sub, LV_LABEL_LONG_MODE_WRAP);
+    lv_obj_set_style_text_font(s_aqi_sub, phone_font_by_size(16), 0);
+    aqi_fill();
+}
+
+/* ---- the page (480 px wide: 448 px inside the margins), scrolled up and down ---- */
+
+/* Now: the 120 px icon, then temperature, description, low and high of today */
+void show_now(const Weather &wx)
+{
     lv_obj_t *now = lv_obj_create(s_content);
     lv_obj_remove_style_all(now);
     lv_obj_set_size(now, LV_PCT(100), LV_SIZE_CONTENT);
     lv_obj_set_flex_flow(now, LV_FLEX_FLOW_ROW);
     lv_obj_set_flex_align(now, LV_FLEX_ALIGN_CENTER, LV_FLEX_ALIGN_CENTER, LV_FLEX_ALIGN_CENTER);
-    lv_obj_set_style_pad_column(now, 24, 0);
-    make_icon(now, code_kind(wx.code), wx.is_day, 120);
+    lv_obj_set_style_pad_column(now, 20, 0);
+    lv_obj_remove_flag(now, static_cast<lv_obj_flag_t>(LV_OBJ_FLAG_CLICKABLE | LV_OBJ_FLAG_SCROLLABLE));
+    make_icon(now, wx.code, wx.is_day, 120);
     lv_obj_t *col = lv_obj_create(now);
     lv_obj_remove_style_all(col);
     lv_obj_set_size(col, LV_SIZE_CONTENT, LV_SIZE_CONTENT);
+    lv_obj_set_style_max_width(col, 448 - 120 - 20, 0);
     lv_obj_set_flex_flow(col, LV_FLEX_FLOW_COLUMN);
+    lv_obj_remove_flag(col, static_cast<lv_obj_flag_t>(LV_OBJ_FLAG_CLICKABLE | LV_OBJ_FLAG_SCROLLABLE));
     lv_obj_t *temp = lv_label_create(col);
     lv_obj_set_style_text_font(temp, &lv_font_montserrat_44, 0);
     lv_label_set_text_fmt(temp, "%d°C", wx.temp);
     lv_obj_t *desc = lv_label_create(col);
     lv_obj_set_style_text_font(desc, phone_font_by_size(24), 0);
     lv_label_set_text(desc, code_text(wx.code));
+    if (wx.days > 0) {
+        lv_obj_t *hl = lv_label_create(col);
+        lv_obj_add_style(hl, &s_sub, 0);
+        lv_obj_set_style_text_font(hl, phone_font_by_size(18), 0);
+        lv_label_set_text_fmt(hl, T("Thấp %d° · Cao %d°", "Low %d° · High %d°"), wx.day[0].tmin, wx.day[0].tmax);
+    }
+}
 
-    /* feels like, humidity, wind */
-    lv_obj_t *stats = lv_obj_create(s_content);
-    lv_obj_remove_style_all(stats);
-    lv_obj_set_size(stats, LV_PCT(100), LV_SIZE_CONTENT);
-    lv_obj_add_style(stats, &s_card, 0);
-    lv_obj_set_style_radius(stats, 16, 0);
-    lv_obj_set_style_pad_ver(stats, 12, 0);
-    lv_obj_set_flex_flow(stats, LV_FLEX_FLOW_ROW);
-    char buf[24];
+/* The next 24 hours in one card scrolled sideways, 68 px a cell (about 6 seen): hour, icon, temperature,
+   chance of rain */
+void show_hours(const Weather &wx)
+{
+    if (wx.hours == 0) {
+        return;
+    }
+    lv_obj_t *strip = card(section(T("24 giờ tới", "Next 24 hours")));
+    /* clickable: a drag that starts on it scrolls it (the cells are not clickable, so it gets the touch);
+       an up or down drag goes on to the page */
+    lv_obj_add_flag(strip, static_cast<lv_obj_flag_t>(LV_OBJ_FLAG_CLICKABLE | LV_OBJ_FLAG_SCROLLABLE));
+    lv_obj_set_scroll_dir(strip, LV_DIR_HOR);
+    lv_obj_set_scrollbar_mode(strip, LV_SCROLLBAR_MODE_OFF);
+    lv_obj_set_flex_flow(strip, LV_FLEX_FLOW_ROW);
+    lv_obj_set_style_pad_ver(strip, 12, 0);
+    lv_obj_set_style_pad_hor(strip, 6, 0);
+    for (int i = 0; i < wx.hours; i++) {
+        const Hour &h = wx.hour[i];
+        lv_obj_t *c = lv_obj_create(strip);
+        lv_obj_remove_style_all(c);
+        lv_obj_set_size(c, 68, LV_SIZE_CONTENT);
+        lv_obj_set_flex_flow(c, LV_FLEX_FLOW_COLUMN);
+        lv_obj_set_flex_align(c, LV_FLEX_ALIGN_START, LV_FLEX_ALIGN_CENTER, LV_FLEX_ALIGN_CENTER);
+        lv_obj_set_style_pad_row(c, 2, 0);
+        lv_obj_remove_flag(c, static_cast<lv_obj_flag_t>(LV_OBJ_FLAG_CLICKABLE | LV_OBJ_FLAG_SCROLLABLE));
+        lv_obj_t *hl = lv_label_create(c);
+        lv_obj_set_style_text_font(hl, phone_font_by_size(16), 0);
+        if (i == 0) {
+            lv_label_set_text(hl, T("Bây giờ", "Now"));
+        } else {
+            lv_obj_add_style(hl, &s_sub, 0);
+            lv_label_set_text_fmt(hl, "%02d:00", h.hour);
+        }
+        make_icon(c, h.code, h.is_day, 56);
+        lv_obj_t *tl = lv_label_create(c);
+        lv_label_set_text_fmt(tl, "%d°", h.temp);
+        lv_obj_t *rl = lv_label_create(c);
+        lv_obj_set_style_text_font(rl, phone_font_by_size(16), 0);
+        if (h.rain >= 30) {
+            lv_obj_set_style_text_color(rl, lv_color_hex(COLOR_RAIN), 0);
+        } else {
+            lv_obj_add_style(rl, &s_sub, 0);
+        }
+        if (h.rain < 0) {
+            lv_label_set_text(rl, DASH);
+        } else {
+            lv_label_set_text_fmt(rl, "%d%%", h.rain);
+        }
+    }
+}
+
+/* 3 x 3 tiles: feels like, humidity, wind; UV, pressure, visibility; dew point, clouds, precipitation;
+   then the air quality across the width */
+void show_details(const Weather &wx)
+{
+    lv_obj_t *sec = section(T("Chi tiết", "Details"));
+    lv_obj_t *grid = lv_obj_create(sec);
+    lv_obj_remove_style_all(grid);
+    lv_obj_set_size(grid, LV_PCT(100), LV_SIZE_CONTENT);
+    lv_obj_set_flex_flow(grid, LV_FLEX_FLOW_COLUMN);
+    lv_obj_set_style_pad_row(grid, 10, 0);
+    lv_obj_remove_flag(grid, static_cast<lv_obj_flag_t>(LV_OBJ_FLAG_CLICKABLE | LV_OBJ_FLAG_SCROLLABLE));
+    char buf[40], title[40];
+
+    lv_obj_t *row = tile_row(grid);
     snprintf(buf, sizeof(buf), "%d°C", wx.feels);
-    stat(stats, T("Cảm giác", "Feels like"), buf);
+    tile(row, T("Cảm giác", "Feels like"), buf);
     snprintf(buf, sizeof(buf), "%d%%", wx.humidity);
-    stat(stats, T("Độ ẩm", "Humidity"), buf);
+    tile(row, T("Độ ẩm", "Humidity"), buf);
+    /* the tile is narrow: the compass point goes in the title, the arrow before the speed */
+    if (wx.wind_dir >= 0) {
+        snprintf(title, sizeof(title), "%s · %s", T("Gió", "Wind"), compass(wx.wind_dir));
+    } else {
+        strlcpy(title, T("Gió", "Wind"), sizeof(title));
+    }
     snprintf(buf, sizeof(buf), "%d km/h", wx.wind);
-    stat(stats, T("Gió", "Wind"), buf);
+    lv_obj_t *wv = tile(row, title, buf);
+    if (wx.wind_dir >= 0) {
+        lv_obj_t *box = lv_obj_get_parent(wv);
+        lv_obj_t *wr = lv_obj_create(box);
+        lv_obj_remove_style_all(wr);
+        lv_obj_set_size(wr, LV_PCT(100), LV_SIZE_CONTENT);
+        lv_obj_set_flex_flow(wr, LV_FLEX_FLOW_ROW);
+        lv_obj_set_flex_align(wr, LV_FLEX_ALIGN_START, LV_FLEX_ALIGN_CENTER, LV_FLEX_ALIGN_CENTER);
+        lv_obj_set_style_pad_column(wr, 6, 0);
+        lv_obj_remove_flag(wr, static_cast<lv_obj_flag_t>(LV_OBJ_FLAG_CLICKABLE | LV_OBJ_FLAG_SCROLLABLE));
+        wind_arrow(wr, wx.wind_dir);
+        lv_obj_set_parent(wv, wr);
+        lv_obj_set_width(wv, 0);
+        lv_obj_set_flex_grow(wv, 1);
+    }
 
-    /* forecast: day, icon, chance of rain, min / max */
-    lv_obj_t *list = lv_obj_create(s_content);
-    lv_obj_remove_style_all(list);
-    lv_obj_set_size(list, LV_PCT(100), LV_SIZE_CONTENT);
-    lv_obj_add_style(list, &s_card, 0);
-    lv_obj_set_style_radius(list, 16, 0);
-    lv_obj_set_style_pad_hor(list, 16, 0);
-    lv_obj_set_style_pad_ver(list, 6, 0);
+    row = tile_row(grid);
+    if (std::isnan(wx.uv)) {
+        strlcpy(buf, DASH, sizeof(buf));
+    } else {
+        snprintf(buf, sizeof(buf), "%.0f · %s", wx.uv, uv_level(wx.uv));
+    }
+    tile(row, T("Chỉ số UV", "UV index"), buf);
+    if (std::isnan(wx.pressure)) {
+        strlcpy(buf, DASH, sizeof(buf));
+    } else {
+        snprintf(buf, sizeof(buf), "%.0f hPa", wx.pressure);
+    }
+    tile(row, T("Áp suất", "Pressure"), buf);
+    if (std::isnan(wx.visibility)) {
+        strlcpy(buf, DASH, sizeof(buf));
+    } else if (wx.visibility >= 1000) {
+        snprintf(buf, sizeof(buf), "%.0f km", wx.visibility / 1000);
+    } else {
+        snprintf(buf, sizeof(buf), "%.0f m", wx.visibility);
+    }
+    tile(row, T("Tầm nhìn", "Visibility"), buf);
+
+    row = tile_row(grid);
+    if (std::isnan(wx.dew)) {
+        strlcpy(buf, DASH, sizeof(buf));
+    } else {
+        snprintf(buf, sizeof(buf), "%.0f°C", wx.dew);
+    }
+    tile(row, T("Điểm sương", "Dew point"), buf);
+    if (wx.cloud < 0) {
+        strlcpy(buf, DASH, sizeof(buf));
+    } else {
+        snprintf(buf, sizeof(buf), "%d%%", wx.cloud);
+    }
+    tile(row, T("Mây", "Clouds"), buf);
+    if (std::isnan(wx.precip)) {
+        strlcpy(buf, DASH, sizeof(buf));
+    } else {
+        snprintf(buf, sizeof(buf), "%.1f mm", wx.precip);
+    }
+    tile(row, T("Lượng mưa", "Rain"), buf);
+    even_rows(grid);
+
+    aqi_tile(sec);
+}
+
+/* 7 days, a 64 px row each: day over date (80), icon (56), chance of rain (48), min (44), a bar on the scale
+   of the week (the rest, about 130 px), max (44) */
+void show_days(const Weather &wx)
+{
+    static const char *const days_vi[] = {"CN", "T2", "T3", "T4", "T5", "T6", "T7"};
+    static const char *const days_en[] = {"Sun", "Mon", "Tue", "Wed", "Thu", "Fri", "Sat"};
+    if (wx.days == 0) {
+        return;
+    }
+    int lo = wx.day[0].tmin, hi = wx.day[0].tmax;
+    for (int i = 1; i < wx.days; i++) {
+        lo = wx.day[i].tmin < lo ? wx.day[i].tmin : lo;
+        hi = wx.day[i].tmax > hi ? wx.day[i].tmax : hi;
+    }
+    const int span = hi > lo ? hi - lo : 1;
+    const lv_color_t cold = lv_color_hex(COLOR_COLD), warm = lv_color_hex(COLOR_WARM);
+
+    lv_obj_t *list = card(section(T("7 ngày tới", "7-day forecast")));
+    lv_obj_set_style_pad_hor(list, 14, 0);
+    lv_obj_set_style_pad_ver(list, 4, 0);
     lv_obj_set_flex_flow(list, LV_FLEX_FLOW_COLUMN);
     for (int i = 0; i < wx.days; i++) {
         const Day &d = wx.day[i];
         lv_obj_t *row = lv_obj_create(list);
         lv_obj_remove_style_all(row);
-        lv_obj_set_size(row, LV_PCT(100), 48);
-        lv_obj_remove_flag(row, LV_OBJ_FLAG_SCROLLABLE);
-        lv_obj_t *name = lv_label_create(row);
+        lv_obj_set_size(row, LV_PCT(100), 64);
+        lv_obj_set_flex_flow(row, LV_FLEX_FLOW_ROW);
+        lv_obj_set_flex_align(row, LV_FLEX_ALIGN_START, LV_FLEX_ALIGN_CENTER, LV_FLEX_ALIGN_CENTER);
+        lv_obj_remove_flag(row, static_cast<lv_obj_flag_t>(LV_OBJ_FLAG_CLICKABLE | LV_OBJ_FLAG_SCROLLABLE));
+
+        /* the day over its date */
+        lv_obj_t *nm = lv_obj_create(row);
+        lv_obj_remove_style_all(nm);
+        lv_obj_set_size(nm, 80, LV_SIZE_CONTENT);
+        lv_obj_set_flex_flow(nm, LV_FLEX_FLOW_COLUMN);
+        lv_obj_remove_flag(nm, static_cast<lv_obj_flag_t>(LV_OBJ_FLAG_CLICKABLE | LV_OBJ_FLAG_SCROLLABLE));
+        lv_obj_t *name = lv_label_create(nm);
         const int wd = weekday(d.date);
         lv_label_set_text(name, i == 0 ? T("Hôm nay", "Today")
-                          : (phone_lang_get() == PHONE_LANG_VI ? days_vi[wd] : days_en[wd]));
-        lv_obj_align(name, LV_ALIGN_LEFT_MID, 0, 0);
-        lv_obj_align(make_icon(row, code_kind(d.code), true, 40), LV_ALIGN_LEFT_MID, 118, 0);
+                          : wd < 0 ? DASH : (phone_lang_get() == PHONE_LANG_VI ? days_vi[wd] : days_en[wd]));
+        int y, m, dd;
+        if (parse_date(d.date, y, m, dd)) {
+            lv_obj_t *date = lv_label_create(nm);
+            lv_obj_add_style(date, &s_sub, 0);
+            lv_obj_set_style_text_font(date, phone_font_by_size(16), 0);
+            lv_label_set_text_fmt(date, "%02d/%02d", dd, m);
+        }
+
+        make_icon(row, d.code, true, 56);
+
         lv_obj_t *rain = lv_label_create(row);
+        lv_obj_set_width(rain, 48);
+        lv_obj_set_style_text_align(rain, LV_TEXT_ALIGN_RIGHT, 0);
         if (d.rain >= 50) {
             lv_obj_set_style_text_color(rain, lv_color_hex(COLOR_RAIN), 0);
         } else {
             lv_obj_add_style(rain, &s_sub, 0);
         }
-        lv_obj_set_style_text_font(rain, phone_font_by_size(18), 0);
-        lv_label_set_text_fmt(rain, "%d%%", d.rain);
-        lv_obj_align(rain, LV_ALIGN_LEFT_MID, 190, 0);
-        lv_obj_t *range = lv_label_create(row);
-        lv_label_set_text_fmt(range, "%d° / %d°", d.tmin, d.tmax);
-        lv_obj_align(range, LV_ALIGN_RIGHT_MID, 0, 0);
+        lv_obj_set_style_text_font(rain, phone_font_by_size(16), 0);
+        if (d.rain < 0) {
+            lv_label_set_text(rain, DASH);
+        } else {
+            lv_label_set_text_fmt(rain, "%d%%", d.rain);
+        }
+
+        lv_obj_t *tmin = lv_label_create(row);
+        lv_obj_set_width(tmin, 44);
+        lv_obj_set_style_text_align(tmin, LV_TEXT_ALIGN_RIGHT, 0);
+        lv_obj_add_style(tmin, &s_sub, 0);
+        lv_label_set_text_fmt(tmin, "%d°", d.tmin);
+
+        /* the bar: from min to max of the day on the scale of the week, coloured cold to warm by place */
+        lv_obj_t *track = lv_obj_create(row);
+        lv_obj_remove_style_all(track);
+        lv_obj_set_size(track, 0, 8);
+        lv_obj_set_flex_grow(track, 1);
+        lv_obj_set_style_margin_hor(track, 10, 0);
+        lv_obj_set_style_radius(track, 4, 0);
+        lv_obj_set_style_bg_opa(track, TRACK_OPA, 0);
+        lv_obj_set_style_bg_color(track, lv_color_white(), 0);
+        lv_obj_remove_flag(track, static_cast<lv_obj_flag_t>(LV_OBJ_FLAG_CLICKABLE | LV_OBJ_FLAG_SCROLLABLE));
+        int p0 = (d.tmin - lo) * 100 / span;
+        int p1 = (d.tmax - lo) * 100 / span;
+        p0 = p0 < 0 ? 0 : (p0 > 100 ? 100 : p0);
+        p1 = p1 < p0 ? p0 : (p1 > 100 ? 100 : p1);
+        if (p1 - p0 < 4) {                          /* a day with min = max is still a short bar */
+            p0 = p1 - 4 < 0 ? 0 : p1 - 4;
+            p1 = p0 + 4;
+        }
+        lv_obj_t *fill = lv_obj_create(track);
+        lv_obj_remove_style_all(fill);
+        lv_obj_set_pos(fill, LV_PCT(p0), 0);
+        lv_obj_set_size(fill, LV_PCT(p1 - p0), LV_PCT(100));
+        lv_obj_set_style_radius(fill, 4, 0);
+        lv_obj_set_style_bg_opa(fill, LV_OPA_COVER, 0);
+        lv_obj_set_style_bg_color(fill, lv_color_mix(warm, cold, static_cast<uint8_t>(p0 * 255 / 100)), 0);
+        lv_obj_set_style_bg_grad_color(fill, lv_color_mix(warm, cold, static_cast<uint8_t>(p1 * 255 / 100)), 0);
+        lv_obj_set_style_bg_grad_dir(fill, LV_GRAD_DIR_HOR, 0);
+        lv_obj_remove_flag(fill, static_cast<lv_obj_flag_t>(LV_OBJ_FLAG_CLICKABLE | LV_OBJ_FLAG_SCROLLABLE));
+
+        lv_obj_t *tmax = lv_label_create(row);
+        lv_obj_set_width(tmax, 44);
+        lv_obj_set_style_text_align(tmax, LV_TEXT_ALIGN_RIGHT, 0);
+        lv_label_set_text_fmt(tmax, "%d°", d.tmax);
     }
+}
+
+void show_weather()
+{
+    const Weather &wx = s_wx;
+    lv_obj_clean(s_content);
+    show_bg(wx);
+
+    show_now(wx);
+    show_hours(wx);
+    show_details(wx);
+    show_days(wx);
 
     lv_obj_t *credit = lv_label_create(s_content);
     lv_obj_add_style(credit, &s_sub, 0);
+    lv_obj_set_width(credit, LV_PCT(100));
+    lv_label_set_long_mode(credit, LV_LABEL_LONG_MODE_WRAP);
+    lv_obj_set_style_text_align(credit, LV_TEXT_ALIGN_CENTER, 0);
     lv_obj_set_style_text_font(credit, phone_font_by_size(14), 0);
     if (wx.place.here) {
         char acc[16];
@@ -934,11 +1559,12 @@ void show_weather()
         }
         lv_label_set_text_fmt(credit, "%s %s, ±%s\n%s", T("Vị trí theo", "Location by"),
                               s_here.by_wifi ? "Wi-Fi" : "IP", acc,
-                              s_here.city[0] ? T("Dữ liệu: open-meteo.com, beaconDB, BigDataCloud", "Data: open-meteo.com, beaconDB, BigDataCloud")
-                                            : T("Dữ liệu: open-meteo.com, beaconDB", "Data: open-meteo.com, beaconDB"));
-        lv_obj_set_style_text_align(credit, LV_TEXT_ALIGN_CENTER, 0);
+                              s_here.city[0] ? T("Dữ liệu: open-meteo.com, beaconDB, BigDataCloud · Icon: Meteocons",
+                                                 "Data: open-meteo.com, beaconDB, BigDataCloud · Icons: Meteocons")
+                                            : T("Dữ liệu: open-meteo.com, beaconDB · Icon: Meteocons",
+                                                "Data: open-meteo.com, beaconDB · Icons: Meteocons"));
     } else {
-        lv_label_set_text(credit, T("Dữ liệu: open-meteo.com", "Data: open-meteo.com"));
+        lv_label_set_text(credit, T("Dữ liệu: open-meteo.com · Icon: Meteocons", "Data: open-meteo.com · Icons: Meteocons"));
     }
 
     struct tm tm;
@@ -1032,7 +1658,7 @@ void on_timer(lv_timer_t *)
             s_have_wx = true;
             set_city_label();       /* the place name of the current location may have changed */
             show_weather();
-        } else if (f == F_DONE) {
+        } else if (f == F_DONE || !same_place(s_fetch_city, s_city)) {
             start_fetch();      /* the city changed while the request was running */
         } else if (s_have_wx) {
             set_status(T("Lỗi cập nhật", "Update failed"));
@@ -1042,6 +1668,17 @@ void on_timer(lv_timer_t *)
                          : T("Không tải được dữ liệu", "Could not load the weather"), true);
             set_status("");
         }
+    }
+    const int a = s_aqi_fetch;
+    if (a == F_DONE || a == F_FAILED) {
+        s_aqi_fetch = F_IDLE;
+        if (a == F_DONE) {
+            s_aqi = s_aqi_new;
+            s_have_aqi = true;
+        } else {
+            s_aqi_failed = true;
+        }
+        aqi_fill();
     }
 }
 
@@ -1057,6 +1694,7 @@ void choose(const Place &p)
     save_choice();
     set_city_label();
     s_have_wx = false;
+    s_aqi_failed = false;
     plain_bg();                             /* not the sky of the city before */
     start_fetch();
 }
