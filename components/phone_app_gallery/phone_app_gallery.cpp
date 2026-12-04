@@ -23,6 +23,7 @@
 #include "driver/ppa.h"
 #include "esp_heap_caps.h"
 #include "esp_log.h"
+#include "esp_system.h"
 #include "esp_timer.h"
 #include "freertos/FreeRTOS.h"
 #include "freertos/semphr.h"
@@ -352,7 +353,10 @@ void worker(void *)
     vTaskDelete(nullptr);
 }
 
-/* Called with the LVGL lock held: the worker never waits for that lock longer than 50 ms */
+/* Called with the LVGL lock held: the worker never waits for that lock longer than 50 ms.
+ * Its waits are bounded (JPEG 2 s, PPA 2 s, the codec while the viewer decodes one photo), so a worker still
+ * running after 5 s is stuck. It still reads the photo list and writes thumbnails into the cells that the caller
+ * frees next: the phone restarts instead. */
 void stop_worker()
 {
     if (!s_task) {
@@ -360,7 +364,9 @@ void stop_worker()
     }
     s_stop = true;
     if (xSemaphoreTake(s_done, pdMS_TO_TICKS(5000)) != pdTRUE) {
-        ESP_LOGE(TAG, "thumbnail task did not stop");
+        ESP_LOGE(TAG, "thumbnail task did not stop in 5 s, restart");
+        vTaskDelay(pdMS_TO_TICKS(500));   /* the log reaches the card */
+        esp_restart();
     }
     s_task = nullptr;
     ESP_LOGI(TAG, "%d thumbnails made, at most %d held (%d KB), %d photos not decoded", s_made, s_live_max,

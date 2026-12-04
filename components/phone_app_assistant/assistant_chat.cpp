@@ -25,6 +25,7 @@
 #include "esp_heap_caps.h"
 #include "esp_timer.h"
 #include "esp_log.h"
+#include "esp_system.h"
 #include "assistant_afe.h"
 #include "assistant_mcp.h"
 #include "assistant_wake.h"
@@ -1071,8 +1072,13 @@ extern "C" void assistant_chat_stop(void)
 {
     if (s_session) {
         post(CMD_STOP);
-        if (xSemaphoreTake(s_done, pdMS_TO_TICKS(10000)) != pdTRUE) {
-            ESP_LOGE(TAG, "session task did not stop");
+        /* closing the connection can take the websocket network time-out (10 s); sends wait 3 s at most.
+         * A session still running after 20 s is stuck: it uses the queues, buffers and the chat handle freed
+         * below, and a second session would share the microphone and speaker with it, so the phone restarts. */
+        if (xSemaphoreTake(s_done, pdMS_TO_TICKS(20000)) != pdTRUE) {
+            ESP_LOGE(TAG, "session task did not stop in 20 s, restart");
+            vTaskDelay(pdMS_TO_TICKS(500));   /* the log reaches the card */
+            esp_restart();
         }
         s_session = nullptr;
     }
@@ -1080,6 +1086,12 @@ extern "C" void assistant_chat_stop(void)
         s_player_run = false;
         for (int i = 0; i < 100 && !s_player_done; i++) {
             vTaskDelay(pdMS_TO_TICKS(10));
+        }
+        if (!s_player_done) {
+            /* it waits 100 ms for audio, then one speaker write: past 1 s it is stuck and still reads the queue */
+            ESP_LOGE(TAG, "player did not stop in 1 s, restart");
+            vTaskDelay(pdMS_TO_TICKS(500));
+            esp_restart();
         }
         s_player = nullptr;
     }

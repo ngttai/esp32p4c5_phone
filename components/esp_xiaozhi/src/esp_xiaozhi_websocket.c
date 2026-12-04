@@ -14,6 +14,10 @@
 #include "esp_xiaozhi_websocket.h"
 #include "esp_xiaozhi_payload.h"
 
+/* phone: a send waits at most this long (portMAX_DELAY waited forever on a stalled connection, e.g. weak 4G,
+ * and held the caller, the Assistant session task, so it could not stop); a failed send drops the connection */
+#define XIAOZHI_WS_SEND_TIMEOUT pdMS_TO_TICKS(3000)
+
 typedef struct esp_xiaozhi_websocket_s {
     char url[ESP_XIAOZHI_WEBSOCKET_MAX_STRING_SIZE];
     char token[ESP_XIAOZHI_WEBSOCKET_MAX_STRING_SIZE];
@@ -295,7 +299,7 @@ esp_err_t esp_xiaozhi_websocket_send_text(esp_xiaozhi_websocket_handle_t handle,
     ESP_RETURN_ON_FALSE(websocket->websocket_client, ESP_ERR_INVALID_STATE, TAG, "Websocket client not initialized");
     ESP_RETURN_ON_FALSE(websocket->websocket_connected, ESP_ERR_INVALID_STATE, TAG, "Websocket is not connected");
 
-    int sent = esp_websocket_client_send_text(websocket->websocket_client, text, strlen(text), portMAX_DELAY);
+    int sent = esp_websocket_client_send_text(websocket->websocket_client, text, strlen(text), XIAOZHI_WS_SEND_TIMEOUT);
     if (sent < 0) {
         websocket->websocket_connected = false;
         if (websocket->callbacks.on_disconnected_callback) {
@@ -317,7 +321,7 @@ esp_err_t esp_xiaozhi_websocket_send_binary(esp_xiaozhi_websocket_handle_t handl
     ESP_RETURN_ON_FALSE(websocket->websocket_client, ESP_ERR_INVALID_STATE, TAG, "Websocket client not initialized");
     ESP_RETURN_ON_FALSE(websocket->websocket_connected, ESP_ERR_INVALID_STATE, TAG, "Websocket is not connected");
 
-    int sent = esp_websocket_client_send_bin(websocket->websocket_client, (const char *)data, data_len, portMAX_DELAY);
+    int sent = esp_websocket_client_send_bin(websocket->websocket_client, (const char *)data, data_len, XIAOZHI_WS_SEND_TIMEOUT);
     if (sent < 0) {
         websocket->websocket_connected = false;
         if (websocket->callbacks.on_disconnected_callback) {
