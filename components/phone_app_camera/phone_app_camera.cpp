@@ -32,7 +32,9 @@
 #include "esp_heap_caps.h"
 #include "esp_log.h"
 #include "esp_timer.h"
+#include "esp_system.h"
 #include "esp_video_device.h"
+#include "esp_video_ioctl.h"
 #include "freertos/FreeRTOS.h"
 #include "freertos/semphr.h"
 #include "freertos/task.h"
@@ -606,7 +608,10 @@ bool camera_session()
         fd = open(ESP_VIDEO_MIPI_CSI_DEVICE_NAME, O_RDONLY);
         struct v4l2_format fmt = {};
         fmt.type = V4L2_BUF_TYPE_VIDEO_CAPTURE;
-        ok = fd >= 0 && ioctl(fd, VIDIOC_G_FMT, &fmt) == 0;
+        /* the driver waits forever for a frame by default: a sensor that stops sending would hold this task */
+        struct timeval dq_timeout = {.tv_sec = 2, .tv_usec = 0};
+        ok = fd >= 0 && ioctl(fd, VIDIOC_S_DQBUF_TIMEOUT, &dq_timeout) == 0;
+        ok = ok && ioctl(fd, VIDIOC_G_FMT, &fmt) == 0;
         if (ok) {
             fmt.fmt.pix.pixelformat = V4L2_PIX_FMT_RGB565;
             ok = ioctl(fd, VIDIOC_S_FMT, &fmt) == 0 && fmt.fmt.pix.pixelformat == V4L2_PIX_FMT_RGB565;
@@ -793,15 +798,20 @@ void start_worker()
     }
 }
 
-/* Called with the LVGL lock held: the worker never waits for that lock longer than 50 ms */
+/* Called with the LVGL lock held: the worker never waits for that lock longer than 50 ms.
+ * Every wait in the worker is bounded (frame 2 s, PPA 2 s, JPEG 1-2 s, video file close ~6 s), so a worker still
+ * running after 10 s is stuck. It still uses the preview, JPEG and video buffers and the camera, so freeing them or
+ * starting a second worker would corrupt memory: the phone restarts instead. */
 void stop_worker()
 {
     if (!s_task) {
         return;
     }
     s_stop = true;
-    if (xSemaphoreTake(s_done, pdMS_TO_TICKS(5000)) != pdTRUE) {
-        ESP_LOGE(TAG, "camera task did not stop");
+    if (xSemaphoreTake(s_done, pdMS_TO_TICKS(10000)) != pdTRUE) {
+        ESP_LOGE(TAG, "camera task did not stop in 10 s, restart");
+        vTaskDelay(pdMS_TO_TICKS(500));   /* the log reaches the card */
+        esp_restart();
     }
     s_task = nullptr;
 }
