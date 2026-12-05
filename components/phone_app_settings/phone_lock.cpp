@@ -16,7 +16,9 @@
 #include "phone_fonts.h"
 #include "phone_locale.h"
 #include "phone_cell.h"
+#include "driver/gpio.h"
 #include "esp_pm.h"
+#include "phone_pm.h"
 #include "phone_net.h"
 #include "phone_power.h"
 
@@ -67,6 +69,7 @@ std::atomic<int> s_state{ST_ACTIVE};
 TaskHandle_t s_worker;
 SemaphoreHandle_t s_wake_done;
 bool s_paused;              // worker task only
+int64_t s_off_since;        // esp_timer time of the last screen off (worker task)
 uint32_t s_last_idle;       // LVGL task only
 
 uint32_t timeout_ms()
@@ -910,9 +913,9 @@ void unlock()
 
 /* ---------------- state changes ---------------- */
 
-/* Worker task. The DSI DPI driver holds a CPU_FREQ_MAX lock for good, so the CPU only runs slower when the maximum
- * itself is lowered. 200 MHz while the screen is off: lower ones (100, 40 MHz) slow the buses that feed the DPI stream
- * from PSRAM ("underrun" ~30 times a second, logged from the interrupt). */
+/* Worker task. PM runs without frequency scaling (phone_pm_init: min = max), so the CPU only runs slower when the
+ * maximum itself is lowered: 200 MHz while the screen is off, when the chip is awake (audio playing, network). With the
+ * DPI stream stopped (BSP) and nothing else holding a lock, it light-sleeps instead. */
 void cpu_slow(bool slow)
 {
     static esp_pm_config_t s_normal;
@@ -957,11 +960,15 @@ void go_off()
     }
     /* Nothing to draw with the backlight off: stop LVGL and its tick */
     s_paused = esp_lv_adapter_pause(1000) == ESP_OK;
-    /* Panel asleep (the DPI stream from PSRAM keeps running); nothing is flushed while paused */
+    /* Panel asleep and the DPI stream stopped (BSP): the chip may light-sleep; nothing is flushed while paused */
     if (s_paused && bsp_display_sleep(true) != ESP_OK) {
         ESP_LOGW(TAG, "panel sleep failed");
     }
     cpu_slow(true);
+    unsigned n;
+    long long us;
+    phone_pm_sleep_stats(&n, &us);      /* from here on: the time with the screen off */
+    s_off_since = esp_timer_get_time();
     ESP_LOGI(TAG, "Screen off");
 }
 
@@ -983,7 +990,12 @@ void wake_to_lock()
     s_state = ST_LOCKED;
     vTaskDelay(pdMS_TO_TICKS(FIRST_FRAME_MS));
     bsp_display_brightness_set(user_brightness());
-    ESP_LOGI(TAG, "Screen on (locked)");
+    unsigned n;
+    long long us;
+    phone_pm_sleep_stats(&n, &us);
+    const long long off_us = esp_timer_get_time() - s_off_since;
+    ESP_LOGI(TAG, "Screen on (locked); off %lld s, light sleep %u times, %lld s (%lld %%)", off_us / 1000000, n,
+             us / 1000000, off_us > 0 ? us * 100 / off_us : 0);
 }
 
 /* Worker task */
@@ -1028,8 +1040,25 @@ void worker(void *)
 }
 
 /* LVGL timer: dim and switch off on inactivity */
+/* LVGL task, screen on: the touch INT low for 2 s in a row (10 ticks) is taken as stuck (see bsp_touch_unstick) */
+void touch_watch()
+{
+    static int s_low_ticks;
+    const bool low = gpio_get_level(BSP_LCD_TOUCH_INT) == 0;
+    s_low_ticks = low ? s_low_ticks + 1 : 0;
+    if (s_low_ticks >= 10) {
+        s_low_ticks = 0;
+        if (bsp_touch_unstick()) {
+            ESP_LOGW(TAG, "touch INT stuck low: controller read to release it");
+        }
+    }
+}
+
 void idle_tick(lv_timer_t *)
 {
+    if (s_state != ST_OFF) {
+        touch_watch();
+    }
     const uint32_t idle = lv_display_get_inactive_time(nullptr);
     const uint32_t to = timeout_ms();
     switch (s_state.load()) {
@@ -1068,6 +1097,7 @@ extern "C" void phone_lock_start(void)
     if (s_worker) {
         return;
     }
+    phone_pm_init();
     s_wake_done = xSemaphoreCreateBinary();
     if (xTaskCreate(worker, "lock", 3072, nullptr, 4, &s_worker) != pdPASS) {
         ESP_LOGE(TAG, "Lock task create failed");

@@ -30,6 +30,7 @@
 #include "usb/usb_host.h"
 #include "usb/uvc_host.h"
 #include "bsp/esp-bsp.h"
+#include "phone_pm.h"
 #include "phone_frame.h"
 #include "lvgl.h"
 #include "esp_brookesia.hpp"
@@ -451,6 +452,7 @@ bool stop_camera()
             ESP_LOGE(TAG, "usb_host_uninstall failed");
         }
         s_host_installed = false;
+        phone_pm_hold(false);
     }
     bsp_power_set(BSP_POWER_BOOST_5V, false);
     s_state = ST_OFF;
@@ -487,6 +489,7 @@ void start_camera()
         return;
     }
     s_host_installed = true;
+    phone_pm_hold(true);        /* USB host: no light sleep while it runs */
     if (xTaskCreate(usb_lib_task, "usbcam_usb", 4096, nullptr, 10, &s_usb_task) != pdPASS) {
         s_usb_task = nullptr;
         stop_camera();

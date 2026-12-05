@@ -30,6 +30,7 @@
 #include "class/hid/hid_device.h"
 #include "class/vendor/vendor_device.h"
 #include "bsp/esp-bsp.h"
+#include "phone_pm.h"
 #include "phone_frame.h"
 #include "lvgl.h"
 #include "esp_brookesia.hpp"
@@ -400,6 +401,7 @@ void stop_screen()
     if (s_usb_installed) {
         tinyusb_driver_uninstall();
         s_usb_installed = false;
+        phone_pm_hold(false);
     }
     if (s_decode_task) {
         s_decode_run = false;
@@ -522,6 +524,7 @@ bool start_screen()
         return false;
     }
     s_usb_installed = true;
+    phone_pm_hold(true);        /* USB device: no light sleep while it runs */
     s_running = true;
     ESP_LOGI(TAG, "USB display up: %s", s_vendor_str);
     return true;

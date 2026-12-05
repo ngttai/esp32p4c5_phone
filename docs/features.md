@@ -49,7 +49,7 @@ What the phone does, app by app. Screenshots and the build steps are in the [REA
   - Simple (default): a hand-drawn line draws itself, then "Xin chào!" or "Hello!" (the phone language) fades in. Drawn by LVGL, no image; smoother than the logo.
   - None.
 - **Lock screen**: flip clock, date, Wi-Fi and battery, slide to unlock, charging effect. The wallpaper is the launcher one, blurred at boot.
-- **Screen power**: the screen dims after the timeout, then goes off with the lock screen up. While it is off, LVGL is paused and Wi-Fi uses modem sleep.
+- **Screen power**: the screen dims after the timeout, then goes off with the lock screen up. While it is off, LVGL is paused and Wi-Fi uses modem sleep. On battery the chip then light-sleeps whenever nothing is running (about 95 % of the time when idle; BSP v0.6.0 stops the display stream); the power key wakes it. Playing audio, a transfer, the USB drive, second screen and USB camera keep it awake, and so does USB power: plugged in, it never sleeps.
 - **Keys**:
   - Power key, short press: lock screen, then screen off; wakes the screen when it is off.
   - Power key, long press: power menu (power off, restart).

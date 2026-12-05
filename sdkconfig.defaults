@@ -155,6 +155,21 @@ CONFIG_ESP_NETIF_SET_DNS_PER_DEFAULT_NETIF=y
 CONFIG_BSP_DISPLAY_LVGL_TASK_STACK_SIZE=12288
 # SRAM: the Assistant audio task stack (8 KB) only while it runs, not a static buffer kept for ever
 CONFIG_XIAOZHI_AUDIO_TASK_ALLOC_DYNAMIC=y
-# Power management: phone_lock lowers the CPU to 200 MHz while the screen is off (the DSI DPI lock keeps it at the
-# maximum otherwise; 100 and 40 MHz starve the DPI stream: "underrun")
+# Power management (phone_pm.cpp): no frequency scaling; with the screen off the BSP stops the DSI stream and the chip
+# light-sleeps when nothing holds a lock (tickless idle). Awake but screen off (audio, network): 200 MHz (phone_lock).
+# A PC on the USB-Serial-JTAG port keeps it awake, so flashing and the console work with the screen off.
 CONFIG_PM_ENABLE=y
+CONFIG_FREERTOS_USE_TICKLESS_IDLE=y
+CONFIG_USJ_NO_AUTO_LS_ON_CONNECTION=y
+# phone_pm counts the light sleeps (log at screen on)
+CONFIG_PM_LIGHT_SLEEP_CALLBACKS=y
+# Sleep and idle code runs from PSRAM, not internal RAM: saves ~10 KB SRAM (the DMA margin for Wi-Fi rx), sleep entry is slower.
+# WIFI_RMT_SLP_IRAM_OPT (esp_wifi_remote, default y for a Wi-Fi 6 slave) would select them again; it is about the Wi-Fi
+# library, which runs on the C5, not on the P4.
+# CONFIG_WIFI_RMT_SLP_IRAM_OPT is not set
+# CONFIG_PM_SLEEP_FUNC_IN_IRAM is not set
+# CONFIG_PM_SLP_IRAM_OPT is not set
+# CONFIG_PM_RTOS_IDLE_OPT is not set
+# Volume keys (espressif/button) scanned every 20 ms instead of 5: the scan timer wakes a light sleeping chip
+# (GPIO35 cannot use the button power save mode, only LP pins 0-15 can)
+CONFIG_BUTTON_PERIOD_TIME_MS=20

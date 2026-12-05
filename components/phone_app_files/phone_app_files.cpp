@@ -29,6 +29,7 @@
 #include "esp_timer.h"
 #include "esp_memory_utils.h"
 #include "bsp/esp-bsp.h"
+#include "phone_pm.h"
 #include "lvgl.h"
 #include "esp_brookesia.hpp"
 #ifdef ESP_UTILS_LOG_TAG
@@ -550,6 +551,7 @@ void usb_stop()
     }
     phone_storage_take_back();
     s_usb_on = false;
+    phone_pm_hold(false);
     if (s_usb) {
         lv_obj_add_flag(s_usb, LV_OBJ_FLAG_HIDDEN);
     }
@@ -660,6 +662,7 @@ bool usb_start()
         return false;
     }
     ESP_LOGI(TAG, "USB drive on");
+    phone_pm_hold(true);        /* the PC reads and writes with the screen off too: no light sleep */
     disarm_usb_off();
     lv_obj_remove_flag(s_usb, LV_OBJ_FLAG_HIDDEN);
     lv_obj_move_foreground(s_usb);

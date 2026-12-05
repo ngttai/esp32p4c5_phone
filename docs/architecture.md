@@ -9,7 +9,8 @@ Source layout, configuration and implementation notes.
   - `phone_app_settings.cpp`: Settings app pages.
   - `phone_net.cpp`: Wi-Fi service (saved networks, auto-reconnect, SNTP), `phone_net_online()` (Wi-Fi or 4G).
   - `phone_cell.cpp`: 4G service (module power, SIM, registration, signal, operator, PPP, Wi-Fi first, data counter); `phone_celltest.cpp`: the 4G module test of the Debug page.
-  - `phone_power.cpp`: battery polling, power key, power menu (AXP2101 through the BSP).
+  - `phone_power.cpp`: battery polling, power key, power menu (AXP2101 through the BSP); USB power keeps the chip awake.
+  - `phone_pm.cpp`: power management (400 MHz, light sleep while the screen is off, `phone_pm_hold()` to stay awake, sleep counts logged at screen on).
   - `phone_lock.cpp`: lock screen and screen power policy.
   - `phone_volume.cpp`: volume keys and volume panel.
   - `phone_audio.cpp`: speaker volume, the confirmation beep, and lending the speaker to the Music, Radio and Video apps and the AI Assistant.

@@ -6,4 +6,13 @@ menu "Phone example"
             Mounts the card at the BSP mount point (/sdcard by default) in a background task.
             A card that cannot be mounted is reported as missing; it is never formatted.
             The slot has no card detect pin, so a card inserted later needs a restart.
+
+    config PHONE_LIGHT_SLEEP
+        bool "Light sleep while the screen is off"
+        depends on PM_ENABLE && FREERTOS_USE_TICKLESS_IDLE
+        default y
+        help
+            With the screen off the BSP stops the DSI stream, and the chip enters automatic light sleep whenever
+            nothing holds a power management lock: audio playing (I2S), an SD or SDIO transfer, a PC on the
+            USB-Serial-JTAG port (USJ_NO_AUTO_LS_ON_CONNECTION), the USB drive, second screen or USB camera.
 endmenu

@@ -1,3 +1,4 @@
+#include "phone_pm.h"
 #include "phone_power.h"
 #include "esp_log.h"
 #include "esp_system.h"
@@ -350,10 +351,12 @@ void log_battery(const bsp_battery_info_t &b)
     const int64_t now = esp_timer_get_time();
     const bool steady = b.state == BSP_BATTERY_FULL || b.state == BSP_BATTERY_ABSENT;
     const int64_t every_us = BATTERY_LOG_MS * 1000LL * (steady ? 10 : 1);
-    if (b.state == last_state && b.vbus_present == last_usb && now - last_us < every_us) {
+    /* charging and full count as one state: at 100 % on USB the AXP2101 flips between them every second */
+    const int state = b.state == BSP_BATTERY_FULL ? BSP_BATTERY_CHARGING : b.state;
+    if (state == last_state && b.vbus_present == last_usb && now - last_us < every_us) {
         return;
     }
-    last_state = b.state;
+    last_state = state;
     last_usb = b.vbus_present;
     last_us = now;
     if (b.state == BSP_BATTERY_ABSENT) {
@@ -376,6 +379,13 @@ void poll_task(void *)
             portEXIT_CRITICAL(&s_lock);
             log_battery(info);
             check_low_battery(info);
+            /* On USB (also without a battery) the chip stays awake: light sleep only on battery */
+            static bool s_usb_awake;
+            if (info.vbus_present != s_usb_awake) {
+                s_usb_awake = info.vbus_present;
+                phone_pm_hold(s_usb_awake);
+                ESP_LOGI(TAG, "light sleep %s (USB %s)", s_usb_awake ? "off" : "allowed", s_usb_awake ? "in" : "out");
+            }
         }
         /* Woken early by USB and charger events */
         ulTaskNotifyTake(pdTRUE, pdMS_TO_TICKS(BATTERY_POLL_MS));
