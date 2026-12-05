@@ -17,6 +17,11 @@ namespace {
 
 constexpr int BATTERY_POLL_MS = 5000;
 constexpr int BATTERY_LOG_MS = 60000;        // battery line in the log while nothing changes
+/* Just after USB comes, the AXP2101 ADC can still give full scale for VBUS (16372 mV) and a low battery voltage,
+ * for over 500 ms; the line is 5 V USB only, so a higher reading is read again */
+constexpr uint16_t VBUS_MAX_MV = 7000;
+constexpr int PMIC_RETRY_MS = 250;
+constexpr int PMIC_RETRIES = 8;
 
 constexpr uint32_t COLOR_DIM = 0x000000;
 constexpr uint32_t COLOR_CARD = 0x1C252E;
@@ -368,11 +373,33 @@ void log_battery(const bsp_battery_info_t &b)
     ESP_LOGI(TAG, "battery %d%% %u mV, %s, USB %u mV", b.percent, b.voltage_mv, what, b.vbus_mv);
 }
 
+/* bsp_battery_get_info, read again while the VBUS reading is not real yet */
+bool read_battery(bsp_battery_info_t *info)
+{
+    for (int i = 0;; i++) {
+        if (bsp_battery_get_info(info) != ESP_OK) {
+            return false;
+        }
+        if (!info->vbus_present || info->vbus_mv <= VBUS_MAX_MV) {
+            if (i > 0) {
+                ESP_LOGI(TAG, "USB reading settled after %d ms", i * PMIC_RETRY_MS);
+            }
+            return true;
+        }
+        if (i == PMIC_RETRIES) {
+            ESP_LOGW(TAG, "USB reading still %u mV after %d ms", info->vbus_mv, i * PMIC_RETRY_MS);
+            info->vbus_mv = 0;
+            return true;
+        }
+        vTaskDelay(pdMS_TO_TICKS(PMIC_RETRY_MS));
+    }
+}
+
 void poll_task(void *)
 {
     for (;;) {
         bsp_battery_info_t info;
-        if (bsp_battery_get_info(&info) == ESP_OK) {
+        if (read_battery(&info)) {
             portENTER_CRITICAL(&s_lock);
             s_battery = info;
             s_battery_valid = true;

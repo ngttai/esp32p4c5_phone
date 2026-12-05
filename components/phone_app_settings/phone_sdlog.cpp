@@ -54,6 +54,7 @@ int64_t s_retry_at_us;
 time_t s_last_clock;
 bool s_indexed;             // the file has its line in index.txt
 bool s_continued;           // the file follows a full one of the same boot
+bool s_mid_line;            // the last chunk ended inside a line: notes wait, else they split it
 
 /* ---------------- log hook (any task) ---------------- */
 
@@ -80,7 +81,13 @@ int log_hook(const char *fmt, va_list ap)
         const bool cut = n >= static_cast<int>(sizeof(s_line));
         size_t len = cut ? sizeof(s_line) - 1 : static_cast<size_t>(n);
         if (cut) {
-            s_line[len - 1] = '\n';
+            /* end on a whole UTF-8 character: a cut one makes the file invalid text */
+            size_t end = len - 1;
+            while (end > 0 && (static_cast<unsigned char>(s_line[end]) & 0xC0) == 0x80) {
+                end--;
+            }
+            s_line[end] = '\n';
+            len = end + 1;
         }
         if (xRingbufferSend(s_ring, s_line, len, 0) != pdTRUE) {
             s_dropped++;
@@ -123,6 +130,9 @@ void write_raw(const char *s, size_t len)
 {
     if (s_file && fwrite(s, 1, len, s_file) == len) {
         s_file_size += static_cast<long>(len);
+        if (len > 0) {
+            s_mid_line = s[len - 1] != '\n';
+        }
     } else if (s_file) {
         fclose(s_file);
         s_file = nullptr;
@@ -238,6 +248,10 @@ bool open_file(bool next)
     }
     fseek(s_file, 0, SEEK_END);
     s_file_size = ftell(s_file);
+    if (s_mid_line && !fresh) {
+        write_raw("\n", 1);     // the card went away inside a line
+    }
+    s_mid_line = false;
     if (fresh) {
         const esp_app_desc_t *app = esp_app_get_description();
         if (next) {
@@ -300,15 +314,18 @@ void writer_task(void *)
 
         xSemaphoreTake(s_file_mtx, portMAX_DELAY);
         if (s_file) {
-            const uint32_t dropped = s_dropped.exchange(0);
-            if (dropped) {
-                write_note("--- %u log lines not saved (buffer full or busy)\n", static_cast<unsigned>(dropped));
+            if (!s_mid_line) {
+                const uint32_t dropped = s_dropped.exchange(0);
+                if (dropped) {
+                    write_note("--- %u log lines not saved (buffer full or busy)\n", static_cast<unsigned>(dropped));
+                }
             }
             if (data) {
                 write_raw(static_cast<const char *>(data), len);
             }
             const time_t now = time(nullptr);
-            if (clock_valid(now) && (!clock_valid(s_last_clock) || now - s_last_clock >= CLOCK_EVERY_S)) {
+            if (!s_mid_line && clock_valid(now) &&
+                    (!clock_valid(s_last_clock) || now - s_last_clock >= CLOCK_EVERY_S)) {
                 write_clock();
             }
             const int64_t t = esp_timer_get_time();
