@@ -1,12 +1,13 @@
 /*
  * Weather app: current conditions, details, the next 24 hours and a 7-day forecast for a city picked from a
- * list (a text file on the card, phone_weather_cities.h; more are found by name with open-meteo geocoding),
- * or for the current location.
+ * list (a text file on the card, phone_weather_cities.h; more are found by address or name on OpenStreetMap's
+ * Nominatim through phone_place, or typed as "lat, lon"), or for the current location.
  *
  * Data comes from the open-meteo.com forecast API (HTTPS, no key). The current location comes from
  * beaconDB (an open location service, API of the former Mozilla Location Service): the nearby Wi-Fi
  * networks when it knows them, else the IP address, which it falls back to by itself. Its name comes
- * from BigDataCloud's free reverse geocoding for client apps (no key). The request runs in a short
+ * from Nominatim (ward, city) when Wi-Fi located it within 2 km, else from BigDataCloud's free reverse
+ * geocoding for client apps (city, province; no key). The request runs in a short
  * task that never touches the UI: it fills a result that the LVGL timer picks up.
  * The air quality (air-quality-api.open-meteo.com) is only asked when its tile is touched, in a task of its own.
  * Weather icons: Meteocons by Bas Milius (MIT, meteocons/LICENSE), made into C arrays by tools/gen_meteocons.py.
@@ -43,6 +44,8 @@
 #include "phone_fonts.h"
 #include "phone_locale.h"
 #include "phone_net.h"
+#include "phone_place.h"
+#include "esp_attr.h"
 #include "nvs.h"
 #include "phone_keyboard.h"
 #include "phone_paths.h"
@@ -117,7 +120,6 @@ bool same_place(const Place &a, const Place &b)
     return a.here == b.here && (a.here || (strcmp(a.c.lat, b.c.lat) == 0 && strcmp(a.c.lon, b.c.lon) == 0));
 }
 
-constexpr int SEARCH_MAX = 10;              // results of a city search
 constexpr uint32_t COLOR_DANGER = 0xD64545;
 constexpr uint32_t DELETE_ARMED_MS = 3000;  // a long press arms the delete; a tap within this deletes
 constexpr int NAV_STRIP_H = 36;             // the swipe-up strip at the bottom (see the guard in build_ui)
@@ -131,8 +133,9 @@ struct Here {
     int accuracy;           // m
     bool by_wifi;           // false: from the IP address
     bool valid;
-    char city[48];          // empty: not known (not kept across a restart)
-    char region[48];        // province
+    char city[64];          // empty: not known (not kept across a restart); the ward when named by OpenStreetMap
+    char region[64];        // province; the city when named by OpenStreetMap
+    bool osm;               // named by OpenStreetMap (Nominatim), else by BigDataCloud
 };
 Here s_here;                // written by the fetch task while F_BUSY
 
@@ -211,18 +214,14 @@ lv_obj_t *s_aqi_sub;
 
 lv_point_precise_t s_arrow[5];      // the wind arrow (lv_line keeps the address)
 
-/* city search (open-meteo geocoding): the search task fills the hits while S_BUSY */
-struct Hit {
-    WxCity c;
-    char where[96];         // province, country
-};
+/* place search (Nominatim, phone_place): F_BUSY from the request to the answer, taken by on_timer */
 lv_obj_t *s_search;         // search page, over the picker
 lv_obj_t *s_search_ta;
 lv_obj_t *s_search_kb;
 lv_obj_t *s_search_list;
-char s_query[64];
-Hit s_hits[SEARCH_MAX];
+EXT_RAM_BSS_ATTR phone_place_t s_hits[PHONE_PLACE_RESULTS];    // about 2 KB: PSRAM (internal RAM is tight)
 int s_hit_count;
+int s_hit_status;           // HTTP status of the last search, 0 without an answer
 std::atomic<int> s_searching{F_IDLE};
 
 Kind code_kind(int code)
@@ -577,15 +576,74 @@ cJSON *scan_networks()
     return list;
 }
 
-/* Name of s_here (city and province) from BigDataCloud; left empty when the lookup fails */
+constexpr int WARD_ACCURACY_M = 2000;       // a location this good (by Wi-Fi) is named down to its ward
+
+/* First of `keys` in the address object of Nominatim, other than `skip` */
+const char *addr_pick(const cJSON *addr, const char *const *keys, const char *skip)
+{
+    for (; *keys; keys++) {
+        const cJSON *v = cJSON_GetObjectItemCaseSensitive(addr, *keys);
+        if (cJSON_IsString(v) && v->valuestring[0] && (!skip || strcmp(v->valuestring, skip) != 0)) {
+            return v->valuestring;
+        }
+    }
+    return nullptr;
+}
+
+/* Ward and city of s_here from OpenStreetMap (nominatim.openstreetmap.org/reverse, the position is sent there) */
+bool name_place_osm()
+{
+    char lat[16], lon[16], path[200];
+    coord_text(s_here.lat, lat, sizeof(lat));
+    coord_text(s_here.lon, lon, sizeof(lon));
+    snprintf(path, sizeof(path), "/reverse?format=jsonv2&lat=%s&lon=%s&zoom=16&addressdetails=1&accept-language=%s",
+             lat, lon, phone_place_lang());
+    char *body = body_alloc(4096);
+    const int status = body ? phone_place_get(path, body, 4096) : -1;
+    cJSON *root = status == 200 ? cJSON_Parse(body) : nullptr;
+    const cJSON *addr = cJSON_GetObjectItemCaseSensitive(root, "address");
+    static const char *const local[] = {"suburb", "quarter", "city_district", "district", "town", "village", nullptr};
+    static const char *const city[] = {"city", "province", "state", nullptr};
+    static const char *const region[] = {"province", "state", nullptr};
+    const char *l = addr_pick(addr, local, nullptr);
+    const char *c = addr_pick(addr, city, nullptr);
+    if (c && l && strcmp(c, l) == 0) {
+        c = addr_pick(addr, region, l);     /* the town is the city: its province */
+    }
+    const bool ok = l || c;
+    if (ok) {
+        strlcpy(s_here.city, l ? l : c, sizeof(s_here.city));
+        strlcpy(s_here.region, l && c ? c : "", sizeof(s_here.region));
+        s_here.osm = true;
+    } else {
+        ESP_LOGW(TAG, "no OpenStreetMap place name: HTTP %d", status);
+    }
+    cJSON_Delete(root);
+    free(body);
+    return ok;
+}
+
+/* Name of s_here: its ward and city (OpenStreetMap) when located by Wi-Fi within WARD_ACCURACY_M, else (or when
+ * that fails) its city and province from BigDataCloud; left empty when the lookups fail */
 void name_place(char *body)
 {
+    static int s_named_lat, s_named_lon;    /* where the ward name was asked: not asked again within ~200 m */
+    const bool ward = s_here.by_wifi && s_here.accuracy > 0 && s_here.accuracy <= WARD_ACCURACY_M;
+    if (ward && s_here.osm && s_here.city[0] && abs(s_here.lat - s_named_lat) < 20 && abs(s_here.lon - s_named_lon) < 20) {
+        return;
+    }
+    s_here.city[0] = s_here.region[0] = '\0';
+    s_here.osm = false;
+    if (ward && name_place_osm()) {
+        s_named_lat = s_here.lat;
+        s_named_lon = s_here.lon;
+        return;
+    }
     char lat[16], lon[16], url[200];
     coord_text(s_here.lat, lat, sizeof(lat));
     coord_text(s_here.lon, lon, sizeof(lon));
     snprintf(url, sizeof(url), "https://api.bigdatacloud.net/data/reverse-geocode-client?latitude=%s&longitude=%s"
              "&localityLanguage=%s", lat, lon, phone_lang_get() == PHONE_LANG_VI ? "vi" : "en");
-    s_here.city[0] = s_here.region[0] = '\0';
     const int status = http_request(url, nullptr, body);
     cJSON *root = status == 200 ? cJSON_Parse(body) : nullptr;
     const cJSON *city = cJSON_GetObjectItem(root, "city");
@@ -711,75 +769,51 @@ void aqi_task(void *)
     vTaskDelete(nullptr);
 }
 
-/* open-meteo returns "Ð" (U+00D0, Icelandic eth) in some Vietnamese names: the Vietnamese letter is U+0110 */
-void fix_d(char *s)
+/* The name kept for a search result: three levels by the type of the address parts, the result, its ward or
+ * district, its city (else province or state): "Võ Văn Hát, Phường Long Trường, Thành phố Hồ Chí Minh". No postal
+ * code or country. Without address parts: the first two parts of the full name, without a postal code or the last
+ * part (the country). A name too long for the list ends at the last whole part. (From the MetalioClaw4 phone.) */
+void place_name(const phone_place_t &r, char *out, size_t len)
 {
-    auto *p = reinterpret_cast<uint8_t *>(s);
-    for (; *p; p++) {
-        if (p[0] == 0xC3 && (p[1] == 0x90 || p[1] == 0xB0)) {     /* Ð ð -> Đ đ */
-            p[1] = p[1] == 0x90 ? 0x90 : 0x91;
-            p[0] = 0xC4;
-            p++;
+    char parts[4][96];
+    int np = 0;
+    if (r.local[0] || r.city[0]) {
+        for (const char *x : {r.local, r.city}) {
+            if (x[0] && strcmp(x, r.name) != 0 && (np == 0 || strcmp(x, parts[0]) != 0)) {
+                strlcpy(parts[np++], x, sizeof(parts[0]));
+            }
         }
+    } else {
+        const char *p = r.area;
+        while (*p && np < 4) {
+            const size_t n = strcspn(p, ",");
+            char part[96];
+            snprintf(part, sizeof(part), "%.*s", static_cast<int>(n), p);
+            p += n;
+            while (*p == ',' || *p == ' ') {
+                p++;
+            }
+            const bool last = !*p;
+            const bool postal = part[0] && strspn(part, "0123456789 -") == strlen(part);
+            if (part[0] && !postal && !last && strcmp(part, r.name) != 0) {
+                strlcpy(parts[np++], part, sizeof(parts[0]));
+            }
+        }
+    }
+    strlcpy(out, r.name, len);
+    for (int i = 0; i < np && i < 2; i++) {
+        const size_t o = strlen(out);
+        if (o + 2 + strlen(parts[i]) >= len) {
+            break;              /* only whole parts */
+        }
+        snprintf(out + o, len - o, ", %s", parts[i]);
     }
 }
 
-/* Cities named like s_query into s_hits (open-meteo geocoding, no key; finds names typed without accents) */
-void search_task(void *)
+/* Degrees into the text of a city (4 decimals) */
+void deg_text(double v, char *out, size_t len)
 {
-    char *body = body_alloc(BODY_MAX);
-    char q[3 * sizeof(s_query)];
-    size_t n = 0;
-    for (const char *p = s_query; *p && n + 4 < sizeof(q); p++) {
-        const unsigned char ch = static_cast<unsigned char>(*p);
-        if (isalnum(ch) || ch == '-' || ch == '.') {
-            q[n++] = static_cast<char>(ch);
-        } else {
-            n += snprintf(q + n, sizeof(q) - n, "%%%02X", ch);
-        }
-    }
-    q[n] = '\0';
-    char url[320];
-    snprintf(url, sizeof(url), "https://geocoding-api.open-meteo.com/v1/search?name=%s&count=%d&language=%s&format=json",
-             q, SEARCH_MAX, phone_lang_get() == PHONE_LANG_VI ? "vi" : "en");
-    const int status = body ? http_request(url, nullptr, body) : -1;
-    cJSON *root = status == 200 ? cJSON_Parse(body) : nullptr;
-    const cJSON *results = cJSON_GetObjectItem(root, "results");
-    int count = 0;
-    const cJSON *r;
-    cJSON_ArrayForEach(r, results) {
-        if (count >= SEARCH_MAX) {
-            break;
-        }
-        const cJSON *name = cJSON_GetObjectItem(r, "name");
-        const cJSON *lat = cJSON_GetObjectItem(r, "latitude");
-        const cJSON *lon = cJSON_GetObjectItem(r, "longitude");
-        if (!cJSON_IsString(name) || !cJSON_IsNumber(lat) || !cJSON_IsNumber(lon)) {
-            continue;
-        }
-        Hit &h = s_hits[count];
-        h = {};
-        strlcpy(h.c.name, name->valuestring, sizeof(h.c.name));
-        fix_d(h.c.name);
-        coord_text(static_cast<int>(lround(lat->valuedouble * 10000)), h.c.lat, sizeof(h.c.lat));
-        coord_text(static_cast<int>(lround(lon->valuedouble * 10000)), h.c.lon, sizeof(h.c.lon));
-        const cJSON *admin = cJSON_GetObjectItem(r, "admin1");
-        const cJSON *country = cJSON_GetObjectItem(r, "country");
-        snprintf(h.where, sizeof(h.where), "%s%s%s", cJSON_IsString(admin) ? admin->valuestring : "",
-                 cJSON_IsString(admin) && cJSON_IsString(country) ? ", " : "",
-                 cJSON_IsString(country) ? country->valuestring : "");
-        fix_d(h.where);
-        count++;
-    }
-    const bool ok = root != nullptr;
-    if (!ok) {
-        ESP_LOGW(TAG, "city search failed: HTTP %d", status);
-    }
-    cJSON_Delete(root);
-    free(body);
-    s_hit_count = count;
-    s_searching = ok ? F_DONE : F_FAILED;
-    vTaskDelete(nullptr);
+    coord_text(static_cast<int>(lround(v * 10000)), out, len);
 }
 
 /* ---- the choice, kept in NVS ---- */
@@ -790,7 +824,7 @@ void save_choice()
     if (nvs_open(NVS_NS, NVS_READWRITE, &h) != ESP_OK) {
         return;
     }
-    char v[100];
+    char v[180];            // "Name;lat;lon", the name up to 127 bytes
     if (s_city.here) {
         strcpy(v, "@here");
     } else {
@@ -804,7 +838,7 @@ void save_choice()
 void load_choice()
 {
     s_city = {};
-    char v[100] = "";
+    char v[180] = "";
     size_t len = sizeof(v);
     nvs_handle_t h;
     bool found = false;
@@ -1559,7 +1593,10 @@ void show_weather()
         }
         lv_label_set_text_fmt(credit, "%s %s, ±%s\n%s", T("Vị trí theo", "Location by"),
                               s_here.by_wifi ? "Wi-Fi" : "IP", acc,
-                              s_here.city[0] ? T("Dữ liệu: open-meteo.com, beaconDB, BigDataCloud · Icon: Meteocons",
+                              s_here.city[0] && s_here.osm
+                              ? T("Dữ liệu: open-meteo.com, beaconDB, © OpenStreetMap · Icon: Meteocons",
+                                  "Data: open-meteo.com, beaconDB, © OpenStreetMap · Icons: Meteocons")
+                              : s_here.city[0] ? T("Dữ liệu: open-meteo.com, beaconDB, BigDataCloud · Icon: Meteocons",
                                                  "Data: open-meteo.com, beaconDB, BigDataCloud · Icons: Meteocons")
                                             : T("Dữ liệu: open-meteo.com, beaconDB · Icon: Meteocons",
                                                 "Data: open-meteo.com, beaconDB · Icons: Meteocons"));
@@ -1638,10 +1675,12 @@ void on_timer(lv_timer_t *)
         s_del_idx = -1;                     /* the armed delete ran out */
         fill_cities();
     }
-    const int sf = s_searching;
-    if (sf == F_DONE || sf == F_FAILED) {
-        s_searching = F_IDLE;
-        show_hits();
+    if (s_searching == F_BUSY) {
+        const phone_place_state_t st = phone_place_search_take(s_hits, PHONE_PLACE_RESULTS, &s_hit_count, &s_hit_status);
+        if (st == PHONE_PLACE_DONE || st == PHONE_PLACE_FAILED) {
+            s_searching = st == PHONE_PLACE_DONE ? F_IDLE : F_FAILED;
+            show_hits();
+        }
     }
     const int f = s_fetch;
     if (f == F_IDLE && s_wait_net && phone_net_online()) {
@@ -1760,11 +1799,19 @@ lv_obj_t *list_button(lv_obj_t *parent, uint32_t color)
     return b;
 }
 
+/* One line ending with "...": LVGL cuts a DOTS label only at its height, else it wraps (and runs over the next line) */
+void one_line(lv_obj_t *l, const lv_font_t *font)
+{
+    lv_obj_set_style_text_font(l, font, 0);
+    lv_label_set_long_mode(l, LV_LABEL_LONG_MODE_DOTS);
+    lv_obj_set_height(l, lv_font_get_line_height(font));
+}
+
 lv_obj_t *list_label(lv_obj_t *button, const char *text)
 {
     lv_obj_t *l = lv_label_create(button);
     lv_obj_set_width(l, LV_PCT(100));
-    lv_label_set_long_mode(l, LV_LABEL_LONG_MODE_DOTS);
+    one_line(l, lv_obj_get_style_text_font(l, LV_PART_MAIN));
     lv_label_set_text(l, text);
     lv_obj_align(l, LV_ALIGN_LEFT_MID, 0, 0);
     return l;
@@ -1778,14 +1825,14 @@ void fill_cities()
     lv_obj_t *title = lv_label_create(s_cities);
     lv_obj_set_style_text_font(title, phone_font_by_size(24), 0);
     lv_obj_set_style_pad_bottom(title, 6, 0);
-    lv_label_set_text(title, T("Chọn thành phố", "Choose a city"));
+    lv_label_set_text(title, T("Chọn địa điểm", "Choose a place"));
 
     lv_obj_t *find = list_button(s_cities, COLOR_CARD);
     lv_obj_set_style_border_width(find, 1, 0);
     lv_obj_set_style_border_color(find, lv_color_hex(COLOR_ACCENT), 0);
     lv_obj_add_event_cb(find, on_search_open, LV_EVENT_CLICKED, nullptr);
     lv_obj_t *fl = list_label(find, "");
-    lv_label_set_text_fmt(fl, LV_SYMBOL_PLUS "  %s", T("Tìm thành phố", "Find a city"));
+    lv_label_set_text_fmt(fl, LV_SYMBOL_PLUS "  %s", T("Thêm địa điểm", "Add a place"));
     lv_obj_set_style_text_color(fl, lv_color_hex(0x8DBBFF), 0);
 
     for (int k = -1; k < wx_cities_count(); k++) {
@@ -1818,7 +1865,7 @@ void on_city_open(lv_event_t *)
     lv_obj_remove_flag(s_cities, LV_OBJ_FLAG_HIDDEN);
 }
 
-/* ---- city search page ---- */
+/* ---- place search page (Nominatim, or "lat, lon" typed) ---- */
 
 void search_note(const char *text)
 {
@@ -1849,29 +1896,44 @@ void show_keyboard(bool on)
     lv_obj_set_height(s_search_list, LV_MAX(bottom - top - 8, 40));
 }
 
+/* A place found or typed: into the list of the card (once), then shown */
+void add_place(const WxCity &c)
+{
+    Place p = {};
+    p.c = c;
+    if (wx_cities_find(c.lat, c.lon) < 0 && !wx_cities_add(c)) {
+        ESP_LOGW(TAG, "the place is shown but not kept: no card");
+    }
+    choose(p);
+}
+
 void on_hit(lv_event_t *e)
 {
     const int i = static_cast<int>(reinterpret_cast<intptr_t>(lv_event_get_user_data(e)));
     if (s_searching == F_BUSY || i < 0 || i >= s_hit_count) {
         return;
     }
-    Place p = {};
-    p.c = s_hits[i].c;
-    if (wx_cities_find(p.c.lat, p.c.lon) < 0 && !wx_cities_add(p.c)) {
-        ESP_LOGW(TAG, "the city is shown but not kept: no card");
-    }
-    choose(p);
+    WxCity c = {};
+    place_name(s_hits[i], c.name, sizeof(c.name));
+    deg_text(s_hits[i].lat, c.lat, sizeof(c.lat));
+    deg_text(s_hits[i].lon, c.lon, sizeof(c.lon));
+    add_place(c);
 }
 
 void show_hits()
 {
-    if (s_searching != F_IDLE) {
+    lv_obj_clean(s_search_list);
+    if (s_searching == F_FAILED) {
+        s_searching = F_IDLE;
+        char t[96];
+        snprintf(t, sizeof(t), "%s (HTTP %d)", T("Không tìm được, thử lại sau", "Search failed, try again later"),
+                 s_hit_status);
+        search_note(t);
         return;
     }
-    lv_obj_clean(s_search_list);
     if (s_hit_count == 0) {
-        search_note(T("Không tìm thấy. Thử tên khác, gõ không dấu cũng được.",
-                      "Nothing found. Try another name."));
+        search_note(T("Không tìm thấy. Thử ghi rõ hơn, ví dụ thêm phường hoặc thành phố.",
+                      "Nothing found. Try a fuller address, with the district or the city."));
         return;
     }
     for (int i = 0; i < s_hit_count; i++) {
@@ -1879,13 +1941,21 @@ void show_hits()
         lv_obj_set_height(b, 64);
         lv_obj_set_style_pad_ver(b, 8, 0);
         lv_obj_add_event_cb(b, on_hit, LV_EVENT_CLICKED, reinterpret_cast<void *>(static_cast<intptr_t>(i)));
-        lv_obj_t *n = list_label(b, s_hits[i].c.name);
+        lv_obj_t *n = list_label(b, s_hits[i].name);
         lv_obj_align(n, LV_ALIGN_TOP_LEFT, 0, 0);
-        lv_obj_t *w = list_label(b, s_hits[i].where);
-        lv_obj_set_style_text_font(w, phone_font_by_size(16), 0);
+        lv_obj_t *w = list_label(b, s_hits[i].area);
+        one_line(w, phone_font_by_size(16));
         lv_obj_set_style_text_color(w, lv_color_hex(COLOR_SUB), 0);
         lv_obj_align(w, LV_ALIGN_BOTTOM_LEFT, 0, 0);
     }
+    /* Nominatim usage policy: credit OpenStreetMap */
+    lv_obj_t *src = lv_label_create(s_search_list);
+    lv_obj_set_width(src, LV_PCT(100));
+    lv_obj_set_style_text_align(src, LV_TEXT_ALIGN_CENTER, 0);
+    lv_obj_set_style_text_font(src, phone_font_by_size(14), 0);
+    lv_obj_set_style_text_color(src, lv_color_hex(COLOR_SUB), 0);
+    lv_label_set_text(src, T("Kết quả: © OpenStreetMap contributors (Nominatim)",
+                             "Results: © OpenStreetMap contributors (Nominatim)"));
 }
 
 void start_search()
@@ -1898,18 +1968,28 @@ void start_search()
         return;
     }
     show_keyboard(false);
-    if (!phone_net_online()) {
-        search_note(T("Chưa có Internet (Wi-Fi hoặc 4G)", "No Internet (Wi-Fi or 4G)"));
+    /* "10.7769, 106.7009": the place at once, no network needed; its name is the coordinates */
+    double lat, lon;
+    if (phone_place_parse_coords(text, &lat, &lon)) {
+        WxCity c = {};
+        deg_text(lat, c.lat, sizeof(c.lat));
+        deg_text(lon, c.lon, sizeof(c.lon));
+        snprintf(c.name, sizeof(c.name), "%s, %s", c.lat, c.lon);
+        add_place(c);
         return;
     }
-    strlcpy(s_query, text, sizeof(s_query));
+    if (!phone_net_online()) {
+        search_note(T("Chưa có Internet (Wi-Fi hoặc 4G). Toạ độ thì nhập được không cần mạng.",
+                      "No Internet (Wi-Fi or 4G). Coordinates work without one."));
+        return;
+    }
     s_hit_count = 0;
+    if (!phone_place_search_start(text)) {
+        search_note(T("Đang tìm, hoặc không bắt đầu được: hãy thử lại", "Busy or could not start, try again"));
+        return;
+    }
     s_searching = F_BUSY;
     search_note(T("Đang tìm...", "Searching..."));
-    if (xTaskCreate(search_task, "phone_wx_find", 8192, nullptr, 3, nullptr) != pdPASS) {
-        s_searching = F_IDLE;
-        search_note(T("Không tìm được", "Search failed"));
-    }
 }
 
 void on_search_ready(lv_event_t *)
@@ -1942,9 +2022,10 @@ void on_search_open(lv_event_t *)
     s_del_idx = -1;
     lv_textarea_set_text(s_search_ta, "");
     search_note(wx_cities_from_card() || phone_storage_get(nullptr, nullptr) == PHONE_STORAGE_MOUNTED
-                ? T("Gõ tên thành phố, không dấu cũng được, rồi bấm OK", "Type the name of a city, then OK")
-                : T("Gõ tên thành phố rồi bấm OK.\nKhông có thẻ nhớ: thành phố tìm được không lưu vào danh sách.",
-                    "Type the name of a city, then OK.\nNo memory card: a city found is not kept in the list."));
+                ? T("Gõ địa chỉ, tên nơi (phường, quận, thành phố) hoặc \"vĩ độ, kinh độ\", rồi bấm OK",
+                    "Type an address, a place (district, city) or \"lat, lon\", then OK")
+                : T("Gõ địa chỉ, tên nơi hoặc \"vĩ độ, kinh độ\", rồi bấm OK.\nKhông có thẻ nhớ: nơi tìm được không lưu vào danh sách.",
+                    "Type an address, a place or \"lat, lon\", then OK.\nNo memory card: a place found is not kept in the list."));
     lv_obj_remove_flag(s_search, LV_OBJ_FLAG_HIDDEN);
     show_keyboard(true);
 }
@@ -1977,8 +2058,8 @@ void build_search(lv_obj_t *root)
 
     s_search_ta = lv_textarea_create(s_search);
     lv_textarea_set_one_line(s_search_ta, true);
-    lv_textarea_set_max_length(s_search_ta, sizeof(s_query) - 1);
-    lv_textarea_set_placeholder_text(s_search_ta, T("Tên thành phố", "City name"));
+    lv_textarea_set_max_length(s_search_ta, PHONE_PLACE_QUERY_MAX - 1);
+    lv_textarea_set_placeholder_text(s_search_ta, T("Địa chỉ, nơi hoặc vĩ độ, kinh độ", "Address, place or lat, lon"));
     lv_obj_set_width(s_search_ta, 480 - 16 - 48 - 12 - 16);
     lv_obj_align(s_search_ta, LV_ALIGN_TOP_LEFT, 16 + 48 + 12, 10);
     lv_obj_add_event_cb(s_search_ta, on_search_ta, LV_EVENT_CLICKED, nullptr);

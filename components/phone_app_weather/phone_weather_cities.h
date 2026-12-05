@@ -7,7 +7,7 @@
 #pragma once
 
 struct WxCity {
-    char name[64];
+    char name[128];         // UTF-8, a Vietnamese letter takes 2 or 3 bytes: "Võ Văn Hát, Phường Long Trường, ..."
     char lat[12];
     char lon[12];
 };

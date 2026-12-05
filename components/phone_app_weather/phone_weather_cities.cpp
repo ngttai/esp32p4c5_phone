@@ -142,7 +142,7 @@ bool wx_coord_parse(const char *s, int limit, int &out)
 
 bool wx_city_parse(const char *line, WxCity &c)
 {
-    char buf[160];
+    char buf[200];
     if (strlen(line) >= sizeof(buf)) {
         return false;
     }
@@ -191,7 +191,7 @@ void wx_cities_load(void)
     s_from_card = false;
     FILE *f = fopen(path, "r");
     if (f) {
-        char line[200];
+        char line[240];
         int bad = 0;
         while (fgets(line, sizeof(line), f) && static_cast<int>(s_list.size()) < WX_CITIES_MAX) {
             WxCity c;
