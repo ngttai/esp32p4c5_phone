@@ -75,6 +75,7 @@ constexpr uint32_t PHASE_MOUNTING = 1;
 RTC_NOINIT_ATTR boot_rtc_t s_rtc;
 
 std::atomic<bool> s_pending{false};
+std::atomic<int64_t> s_confirm_at_us{0};           /* esp_timer time of the 60 s confirm while s_pending */
 std::atomic<bool> s_pending_at_boot{false};  /* the image was PENDING_VERIFY when the launcher came up */
 std::timed_mutex s_confirm_lock;            /* held while the otadata write of a confirm is running */
 constexpr const char *HOLD_WHO = "update";   /* phone_storage_hold name */         /* running image is PENDING_VERIFY and not confirmed yet */
@@ -87,6 +88,7 @@ esp_timer_handle_t s_timer;
 enum notice_kind_t { NOTICE_NONE, NOTICE_INSTALLED, NOTICE_RESTORED, NOTICE_FAILED, NOTICE_GAVE_UP };
 portMUX_TYPE s_notice_mux = portMUX_INITIALIZER_UNLOCKED;
 notice_kind_t s_notice_kind = NOTICE_NONE;
+std::atomic<int> s_notice_taken_kind{NOTICE_NONE};   /* kind of the last notice taken (text in s_notice_text) */
 char s_notice_ver[32];                      /* the version the text names */
 char s_notice_text[160];
 
@@ -449,6 +451,7 @@ extern "C" void phone_update_boot_ui_ready(void)
     }
     const esp_partition_t *running = esp_ota_get_running_partition();
     const bool pending = is_pending(running);
+    s_confirm_at_us = esp_timer_get_time() + CONFIRM_US;
     s_pending = pending;
     s_pending_at_boot = pending;
     ESP_LOGI(TAG, "launcher up, image %s", pending ? "pending verify: confirm in 60 s" : "confirmed");
@@ -551,6 +554,7 @@ extern "C" const char *phone_update_take_notice(void)
     if (kind == NOTICE_NONE) {
         return nullptr;
     }
+    s_notice_taken_kind = kind;
     switch (kind) {
     case NOTICE_INSTALLED:
         snprintf(s_notice_text, sizeof(s_notice_text), phone_tr("Đã cập nhật lên %s", "Updated to %s"), ver);
@@ -1598,7 +1602,40 @@ extern "C" int phone_update_restore(void)
 
 extern "C" bool phone_update_indicator(void)
 {
-    return s_offer.load() || s_notice_unseen.load() || phone_update_notice_pending();
+    return phone_update_indicator_kind() != PHONE_UPD_IND_NONE;
+}
+
+extern "C" int phone_update_verify_seconds_left(void)
+{
+    if (!s_pending.load()) {
+        return -1;
+    }
+    const int64_t left = s_confirm_at_us.load() - esp_timer_get_time();
+    return left <= 0 ? 0 : static_cast<int>((left + 999999) / 1000000);
+}
+
+extern "C" phone_update_ind_t phone_update_indicator_kind(void)
+{
+    if (s_pending.load()) {
+        return PHONE_UPD_IND_VERIFYING;
+    }
+    taskENTER_CRITICAL(&s_notice_mux);
+    int kind = s_notice_kind;
+    taskEXIT_CRITICAL(&s_notice_mux);
+    if (kind == NOTICE_NONE && s_notice_unseen.load()) {
+        kind = s_notice_taken_kind.load();
+    }
+    switch (kind) {
+    case NOTICE_INSTALLED:
+        return PHONE_UPD_IND_INSTALLED;
+    case NOTICE_RESTORED:
+        return PHONE_UPD_IND_RESTORED;
+    case NOTICE_FAILED:
+    case NOTICE_GAVE_UP:
+        return PHONE_UPD_IND_FAILED;
+    default:
+        return s_offer.load() ? PHONE_UPD_IND_NEW : PHONE_UPD_IND_NONE;
+    }
 }
 
 extern "C" const char *phone_update_notice_peek(void)

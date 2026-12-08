@@ -147,6 +147,18 @@ int phone_update_restore(void);
 
 /** A new version was offered by the last check, or a notice waits: dot on the Settings row. */
 bool phone_update_indicator(void);
+/** What the Settings row shows: a result notice not seen yet first, then a new version. */
+typedef enum {
+    PHONE_UPD_IND_NONE = 0,
+    PHONE_UPD_IND_VERIFYING,    /*!< the new image runs on trial (first 60 s), not confirmed yet */
+    PHONE_UPD_IND_NEW,          /*!< the last check found a newer version */
+    PHONE_UPD_IND_INSTALLED,    /*!< notice: updated */
+    PHONE_UPD_IND_RESTORED,     /*!< notice: the new version failed, previous restored */
+    PHONE_UPD_IND_FAILED,       /*!< notice: the update failed / gave up */
+} phone_update_ind_t;
+phone_update_ind_t phone_update_indicator_kind(void);
+/** Seconds left before the running image is confirmed (0..60), or -1 when it is not on trial. Any task. */
+int phone_update_verify_seconds_left(void);
 /** A notice waits (built by the housekeeping, not taken yet) or is kept for the page. Consumes nothing; cheap, any task. */
 bool phone_update_notice_pending(void);
 /** For the page only, when it renders the text: takes phone_update_take_notice() (which clears state.json result and

@@ -1765,7 +1765,8 @@ bool s_upd_dl_was_busy;
 int s_upd_op_err;                   // last download / install / restore error
 UpdConfirm s_upd_confirm_kind;
 char s_upd_file[48];
-int s_upd_dot = -1;                 // what the main page row shows now (-1 = not drawn yet)
+bool s_upd_verify_shown;            // the notice line shows the 60 s trial countdown
+int s_upd_dot = -1;                 // phone_update_ind_t the main page row shows now (-1 = not drawn yet)
 
 void upd_show(lv_obj_t *o, bool show)
 {
@@ -1811,14 +1812,39 @@ void upd_row_sync()
     if (!s_upd_row_val) {
         return;
     }
-    const int dot = phone_update_indicator() ? 1 : 0;
-    if (dot == s_upd_dot) {
+    const int kind = phone_update_indicator_kind();
+    if (kind == s_upd_dot) {
         return;
     }
-    s_upd_dot = dot;
-    lv_label_set_text_fmt(s_upd_row_val, "%s%s  " LV_SYMBOL_RIGHT, dot ? LV_SYMBOL_BULLET " " : "",
-                          dot ? T("Có mới", "New") : "");
-    lv_obj_set_style_text_color(s_upd_row_val, lv_color_hex(dot ? 0xFF453A : COLOR_SUB), 0);
+    s_upd_dot = kind;
+    const char *text = "";
+    uint32_t color = COLOR_SUB;
+    switch (kind) {
+    case PHONE_UPD_IND_VERIFYING:
+        text = T("Đang thử", "On trial");
+        color = 0x0A84FF;
+        break;
+    case PHONE_UPD_IND_NEW:
+        text = T("Có mới", "New");
+        color = 0xFF453A;
+        break;
+    case PHONE_UPD_IND_INSTALLED:
+        text = T("Đã cập nhật", "Updated");
+        color = 0x30D158;
+        break;
+    case PHONE_UPD_IND_RESTORED:
+        text = T("Đã về bản cũ", "Restored");
+        color = 0xFFD60A;
+        break;
+    case PHONE_UPD_IND_FAILED:
+        text = T("Cập nhật lỗi", "Update failed");
+        color = 0xFF453A;
+        break;
+    default:
+        break;
+    }
+    lv_label_set_text_fmt(s_upd_row_val, "%s%s  " LV_SYMBOL_RIGHT, text[0] ? LV_SYMBOL_BULLET " " : "", text);
+    lv_obj_set_style_text_color(s_upd_row_val, lv_color_hex(color), 0);
 }
 
 void upd_start_download()
@@ -2129,6 +2155,23 @@ void upd_refresh()
     if (phone_update_scan_take(&s_upd_scan)) {
         s_upd_scan_have = true;
         upd_rebuild_list();
+    }
+    /* the first 60 s of a new image: say it runs on trial, a reset or power-off now brings the previous one back */
+    const int left = phone_update_verify_seconds_left();
+    if (left >= 0) {
+        char v[200];
+        snprintf(v, sizeof(v), T("Đang chạy thử %s — đừng tắt máy hay khởi động lại, còn %d giây.",
+                                 "Trying %s — do not power off or restart, %d s left."),
+                 esp_app_get_description()->version, left);
+        set_text_if_changed(s_upd_notice, v);
+        lv_obj_set_style_text_color(s_upd_notice, lv_color_hex(0xFFD60A), 0);
+        upd_show(s_upd_notice, true);
+        s_upd_verify_shown = true;
+    } else if (s_upd_verify_shown) {
+        s_upd_verify_shown = false;
+        lv_obj_set_style_text_color(s_upd_notice, lv_color_hex(0x6FCF97), 0);
+        upd_show(s_upd_notice, false);
+        upd_row_sync();
     }
     const char *n = phone_update_notice_peek();
     if (n) {
@@ -2593,6 +2636,7 @@ void build_ui()
     memset(s_batt_vals, 0, sizeof(s_batt_vals));
     s_pass_title = s_pass_ta = s_eye_lbl = nullptr;
     s_upd_row_val = s_upd_notice = s_upd_status = s_upd_bar = nullptr;
+    s_upd_verify_shown = false;
     s_upd_net_val = s_upd_card_val = nullptr;
     s_upd_btn_check = s_upd_btn_dl = s_upd_btn_cancel = s_upd_btn_inst = s_upd_btn_prev = nullptr;
     s_upd_list_cap = s_upd_list_card = nullptr;
@@ -2653,6 +2697,7 @@ void build_ui()
 
     g = make_group(main_page, T("Thông tin", "Info"));
     s_upd_row_val = group_row(g, LV_SYMBOL_REFRESH, 0x27AE60, T("Cập nhật phần mềm", "Software update"), nullptr, PAGE_UPDATE);
+    lv_obj_set_style_text_font(s_upd_row_val, phone_font_by_size(16), 0);  // fixed small size: the state words sit beside a long key
     upd_row_sync();
     group_row(g, kIconInfo, 0x6B7785, T("Giới thiệu", "About"), nullptr, PAGE_ABOUT);
     group_end(g);
