@@ -9,6 +9,7 @@ What the phone does, app by app. Screenshots and the build steps are in the [REA
   - Display: brightness, screen timeout.
   - Sound: volume and mute.
   - Language, time zone (SNTP once Wi-Fi or 4G is up).
+  - Software update ("Cập nhật phần mềm"): the running version, a check of the stable channel (or beta, a switch; also checked automatically once a day), the notes of the new version, a download to the card with a progress bar and resume, and "Install", which restarts into the updater. Also "Restore previous version" (the version before the last install, kept on the card) and a "Do not offer this version" record. A release marked "cable only" shows a notice and the link of the 16 MB image instead of an install button. See [Software update (OTA)](#software-update-ota) below.
   - Power: power off and restart.
   - About: device (chip, RAM, PSRAM and flash size, MAC), software versions (app, ESP-IDF, ESP32-C5 firmware, ESP-Hosted, LVGL, Brookesia), detected hardware, microSD size, battery and charger.
   - Debug: system monitor, a small box over every screen with the load of both CPU cores, the frames drawn per second, the free / usable internal SRAM (with the lowest and the largest block), the DMA-capable RAM and the PSRAM; the same figures go to the log (tag `SYSMON`) every 5 s, with the three busiest tasks. Turning it on also logs an internal RAM report (tag `MEMDUMP`): task stacks, heap blocks by size, the largest ones and the blocks taken since the last report.
@@ -52,16 +53,20 @@ What the phone does, app by app. Screenshots and the build steps are in the [REA
   - None.
 - **Lock screen**: flip clock, date, Wi-Fi and battery, slide to unlock, charging effect. The wallpaper is the launcher one, blurred at boot.
 - **Screen power**: the screen dims after the timeout, then goes off with the lock screen up. While it is off, LVGL is paused and Wi-Fi uses modem sleep. On battery the chip then light-sleeps whenever nothing is running (about 95 % of the time when idle; BSP v0.6.0 stops the display stream); the power key wakes it. Playing audio, a transfer, the USB drive, second screen and USB camera keep it awake, and so does USB power: plugged in, it never sleeps.
+- **Software update (OTA)**: the flash holds two firmwares, the phone (`ota_0`) and a small updater (`factory`) that runs from the microSD card. The phone downloads the new app to `system/update/new.bin` (with `new.json`: version, size, SHA-256; a cut download goes on from where it stopped), checks the SHA-256, the image header (ESP32-P4, chip revision, project `phone`) and the battery (the phone asks for at least 30 % or USB power, the updater for at least 15 % or USB power), then restarts into the updater, which backs the old app up to `system/update/previous.bin`, writes `ota_0`, reads it back and starts it. The new phone confirms itself once it is up (`esp_ota_mark_app_valid_cancel_rollback()`); if it does not start, the bootloader rolls back and the updater puts the previous app back and the Settings page says which version failed. Settings (NVS) and the card are not touched. Entry points:
+  - Settings > Software update (needs the card and Internet).
+  - A file by hand: copy an `esp32p4c5_phone-app-<tag>.bin` into `system/update/`, hold **Volume up** (IO0) for 3 s at power-on (the bootloader's factory key) to get the updater menu: Run phone, Install from card, Restore previous, Retry new version. The same menu opens by itself when the phone crashes at start three times in a row.
+  - The first install of the OTA layout, and every release marked "cable only", go by cable (README). The last v0.3.x has no OTA.
 - **Keys**:
   - Power key, short press: lock screen, then screen off; wakes the screen when it is off.
   - Power key, long press: power menu (power off, restart).
-  - IO0 / BOOT: volume up / down, with a volume panel under the status bar. They do nothing on the lock screen.
+  - IO0 / BOOT: volume up / down, with a volume panel under the status bar. They do nothing on the lock screen. IO0 (volume up) held 3 s at power-on opens the updater menu.
 - **microSD**: mounted at `/sdcard` in the background at boot (never formatted). Layout (`components/phone_app_settings/phone_paths.h`):
   - `DCIM/`, `Music/`, `Videos/`: the user's media, under the usual names.
   - `apps/`: left to apps installed on the card (ESP-Brookesia can install apps there).
   - `appdata/<app>/`: what an app keeps: `appdata/radio/stations.json`, `appdata/music/favorites.txt`, `appdata/assistant/emote/*.eaf`
     (faces that replace the built-in ones). The `sdcard/` folder of this repository is a sample of it.
-  - `system/`: files of the system itself (the card speed test).
+  - `system/`: files of the system itself (the card speed test); `system/update/`: the software update files (`new.bin`, `new.json`, `previous.bin`, `previous.json`, `state.json`, partial downloads `*.part`), which the updater and the phone share.
   - Cards from v0.1.0: `radio/stations.json` and `Music/favorites.txt` are still read when the new file is not there
     (favorites are written to the new place at the next change).
 

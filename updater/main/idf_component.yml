@@ -1,0 +1,6 @@
+dependencies:
+  idf: ">=6.1"
+  # Same versions as the phone (root dependencies.lock)
+  espressif/cjson: "^1.7.19"
+  kevincoooool/esp_lcd_st7102: "^1.0.1"
+  kevincoooool/pmic_axp2101: "^1.0.0"

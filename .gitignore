@@ -1,7 +1,6 @@
 # ESP-IDF build output
 build/
 managed_components/
-dependencies.lock
 
 # Per-developer sdkconfig (keep sdkconfig.defaults in git)
 sdkconfig
@@ -21,3 +20,6 @@ __pycache__/
 
 # Local scratch
 *.log
+
+# Release output (tools/release.sh)
+dist/

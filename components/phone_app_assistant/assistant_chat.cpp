@@ -38,6 +38,7 @@
 #include "bsp/esp-bsp.h"
 #include "phone_audio.h"
 #include "phone_locale.h"
+#include "phone_update.h"
 #include "assistant_chat.h"
 
 namespace {
@@ -1125,6 +1126,7 @@ extern "C" void assistant_chat_stop(void)
         if (xSemaphoreTake(s_done, pdMS_TO_TICKS(20000)) != pdTRUE) {
             ESP_LOGE(TAG, "session task did not stop in 20 s, restart");
             vTaskDelay(pdMS_TO_TICKS(500));   /* the log reaches the card */
+            phone_update_before_restart();
             esp_restart();
         }
         s_session = nullptr;
@@ -1138,6 +1140,7 @@ extern "C" void assistant_chat_stop(void)
             /* it waits 100 ms for audio, then one speaker write: past 1 s it is stuck and still reads the queue */
             ESP_LOGE(TAG, "player did not stop in 1 s, restart");
             vTaskDelay(pdMS_TO_TICKS(500));
+            phone_update_before_restart();
             esp_restart();
         }
         s_player = nullptr;

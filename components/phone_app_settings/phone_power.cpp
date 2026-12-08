@@ -9,6 +9,7 @@
 #include "bsp/esp-bsp.h"
 #include "phone_fonts.h"
 #include "phone_locale.h"
+#include "phone_update.h"
 #include "phone_lock.h"
 
 #define TAG "ph.power"
@@ -96,11 +97,13 @@ void do_restart(lv_timer_t *)
 {
     bsp_display_brightness_set(0);
     vTaskDelay(pdMS_TO_TICKS(100));
+    phone_update_before_restart();
     esp_restart();
 }
 
 void do_off(lv_timer_t *)
 {
+    phone_update_before_restart();
     bsp_power_off();
     ESP_LOGE(TAG, "Power off failed");
     close_menu();

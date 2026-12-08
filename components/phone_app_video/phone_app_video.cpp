@@ -51,6 +51,7 @@
 #include "esp_aac_dec.h"
 #include "bsp/esp-bsp.h"
 #include "phone_frame.h"
+#include "phone_update.h"
 #include "lvgl.h"
 #include "esp_brookesia.hpp"
 #ifdef ESP_UTILS_LOG_TAG
@@ -1142,6 +1143,7 @@ void stop_player()
     if (xSemaphoreTake(s_done, pdMS_TO_TICKS(5000)) != pdTRUE) {
         ESP_LOGE(TAG, "player task did not stop in 5 s, restart");
         vTaskDelay(pdMS_TO_TICKS(500));   /* the log reaches the card */
+        phone_update_before_restart();
         esp_restart();
     }
     s_task = nullptr;

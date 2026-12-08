@@ -1,0 +1,43 @@
+CONFIG_IDF_TARGET="esp32p4"
+
+# Bootloader-relevant options mirror the phone's sdkconfig.defaults: the bootloader is built and flashed by the phone
+# project, but keep these equal so this project's own bootloader build and the app agree on chip and flash setup.
+CONFIG_ESP32P4_REV_MIN_300=y
+CONFIG_ESP_DEFAULT_CPU_FREQ_MHZ_400=y
+CONFIG_COMPILER_DISABLE_DEFAULT_ERRORS=y
+CONFIG_ESPTOOLPY_FLASHMODE_QIO=y
+CONFIG_ESPTOOLPY_FLASHSIZE_16MB=y
+CONFIG_SPIRAM=y
+CONFIG_SPIRAM_MODE_HEX=y
+CONFIG_SPIRAM_SPEED_200M=y
+CONFIG_SPIRAM_XIP_FROM_PSRAM=y
+CONFIG_CACHE_L2_CACHE_256KB=y
+CONFIG_CACHE_L2_CACHE_LINE_128B=y
+CONFIG_FREERTOS_HZ=1000
+
+# Same partition table as the phone (the path is relative to this project directory)
+CONFIG_PARTITION_TABLE_CUSTOM=y
+CONFIG_PARTITION_TABLE_CUSTOM_FILENAME="../partitions.csv"
+
+# Size: the whole image must fit in the 1 MB factory partition
+CONFIG_COMPILER_OPTIMIZATION_SIZE=y
+CONFIG_LOG_DEFAULT_LEVEL_INFO=y
+CONFIG_COMPILER_OPTIMIZATION_ASSERTIONS_SILENT=y
+
+# The bootloader is built and flashed by the phone project. Options that the APP side also depends on must match it:
+#  - rollback: esp_ota_set_boot_partition() writes state NEW only with this on (phone then confirms or rolls back)
+#  - factory reset (selects BOOTLOADER_RESERVE_RTC_MEM): same RTC retain-mem layout, so the updater can read the
+#    bootloader's factory-reset flag (bootloader_common_get_rtc_retain_mem_factory_reset_state)
+# (the size options keep this project's own, never flashed, bootloader within 24 576 B as in the phone)
+CONFIG_BOOTLOADER_COMPILER_OPTIMIZATION_SIZE=y
+CONFIG_BOOTLOADER_LOG_LEVEL_INFO=n
+CONFIG_BOOTLOADER_LOG_LEVEL_WARN=y
+CONFIG_BOOTLOADER_APP_ROLLBACK_ENABLE=y
+CONFIG_BOOTLOADER_FACTORY_RESET=y
+CONFIG_BOOTLOADER_NUM_PIN_FACTORY_RESET=0
+CONFIG_BOOTLOADER_FACTORY_RESET_PIN_LOW=y
+CONFIG_BOOTLOADER_DATA_FACTORY_RESET="otadata"
+CONFIG_BOOTLOADER_HOLD_TIME_GPIO=3
+
+# esp_image_verify + PSA hashing + FAT on the main task
+CONFIG_ESP_MAIN_TASK_STACK_SIZE=8192

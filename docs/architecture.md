@@ -19,6 +19,10 @@ Source layout, configuration and implementation notes.
   - `phone_locale.cpp`: language, time zone and small NVS preferences.
   - `fonts/`: UI fonts with Vietnamese glyphs (Be Vietnam Pro, 12 to 28 px, SIL Open Font License, see `fonts/OFL.txt`) and the 120 px digits of the lock screen clock (Be Vietnam Pro Medium).
   - `tools/gen_lv_font.py`: script that generated the UI fonts from the TTF (Python with Pillow).
+- `updater/`: the second firmware, an ESP-IDF project of its own (`project(updater)`, not the BSP, no LVGL, no ESP-Hosted: the display is driven directly, 8x16 text) that runs from the `factory` partition. `upd_flow.c` the flows, `upd_flash.c` the `ota_0` writer and checks, `upd_hw.c` keys, PMIC and card, `upd_screen.c` text screen, `upd_menu.c` the menu. It writes `ota_0` and `otadata` only.
+- `components/update_core/`: pure C shared by both firmwares and tested on the PC (`test_host/run.sh`): version compare, channel manifest, image header check, `state.json` / `new.json` / `previous.json` parsing, download helpers. `UC_UPDATER_PROTOCOL` (now 1) is the updater version a manifest's `min_updater` is compared with.
+- `components/phone_app_settings/phone_update.cpp`: the phone side (confirm, crash-loop counter, channel check, download, install and restore requests, the Settings page data).
+- `partitions.csv` (shared by both projects), `update/stable.json` and `update/beta.json` (the channels, read from `main` on GitHub), `tools/release.sh` and `tools/release_check.c` (release build, see the README).
 - `components/phone_app_level/`: the Level app.
 - `components/phone_app_camera/`: the Camera app.
 - `components/phone_app_gallery/`: the Gallery app.
@@ -40,6 +44,44 @@ Source layout, configuration and implementation notes.
 - `components/brookesia_app_squareline_demo/`: Squareline demo app.
 - `components/phone_common_net/`: boot-time Wi-Fi for the RainMaker workflow; a no-op here (`CONFIG_RAINMAKER_APP_SUPPORT=n`).
 - Board support package: `esp32p4c5_bsp` from GitHub, tag `v0.2.1`, pulled in by `main/idf_component.yml` (git source, `bsp/esp32p4c5_bsp`). To change the BSP alongside the phone, swap the git source for `override_path` to a local clone (the comment in that file shows it).
+
+## Software update (OTA)
+
+Flash layout (`partitions.csv`, 16 MB):
+
+| Name | Offset | Size | Holds |
+|---|---|---|---|
+| bootloader | `0x2000` | | second-stage bootloader (rollback and factory key on) |
+| partition table | `0x8000` | | |
+| `nvs` | `0x9000` | 24 KB | settings |
+| `phy_init` | `0xF000` | 4 KB | |
+| `otadata` | `0x10000` | 8 KB | which app boots and its state |
+| `factory` | `0x20000` | 1 MB | the updater |
+| `ota_0` | `0x120000` | 0xDF0000 (about 14 MB) | the phone |
+| `model` | `0xF10000` | 960 KB | esp-sr speech model |
+
+There is one OTA slot: the updater overwrites `ota_0` from a file on the card, so the card is the only staging area and nothing needs two app slots. `nvs`, `phy_init` and `model` keep the offsets of the older layout (a cable install with offsets keeps settings and model).
+
+Boot sequence. `otadata` blank (first install, or erased by the factory key): the bootloader runs `factory`, the updater sees a valid phone image in `ota_0`, marks it for boot (`esp_ota_set_boot_partition()`, state NEW) and restarts into it. With rollback on (`CONFIG_BOOTLOADER_APP_ROLLBACK_ENABLE`) a NEW image that resets before it is confirmed is marked ABORTED by the bootloader, which then boots `factory` again.
+
+The contract between the phone and the updater is `system/update/state.json` on the card: `{"request": "", "result": "", "failed_version": "", "tries": 0}` (`uc_state_parse()` / `uc_state_write()`; every key optional).
+
+- Phone, to ask for an action: writes `state.json` atomically (`.part` file, `fsync`, replace) with `request` = `install` (the staged `new.bin` + `new.json`), `restore` (`previous.bin`) or `menu`, `tries` = 0, `result` empty, `failed_version` kept; only then `esp_ota_set_boot_partition(factory)` (it erases `otadata`) and a restart. It never switches to `factory` without a request.
+- Updater: runs the request. Install: checks `new.bin` (size, SHA-256, image header with `uc_image_check()`), the battery, `tries` (at most 3), backs up `ota_0` to `previous.bin` + `previous.json`, writes `ota_0`, reads it back, then `esp_ota_set_boot_partition(ota_0)` and `result` = `installed`. Restore is the same without the backup. It never writes `nvs`, `phy_init` or `model`.
+- Phone, after the start: `esp_ota_mark_app_valid_cancel_rollback()` once the system is up (60 s), then clears `request`, sets `tries` = 0, fills `result` (`installed`, `restored`, `failed`, `gave_up`, `cancelled`), shows it once and deletes `new.*`. `failed_version` is kept until the user has seen it. A `state.json` missing but with a valid `state.json.part` is read from the part file (a crash between the write and the replace).
+- Test-only hook: a first line in `system/update/channel_url.txt` on the card replaces the channel URL (stable and beta; plain `http://` allowed, logged at W); `CONFIG_PHONE_UPDATE_CRASH_TEST` (`sdkconfig.crashtest`) aborts 20 s after the UI is up.
+- Rollback: `ota_0` ABORTED or invalid at the updater start makes it restore `previous.bin` when that checks out (result `restored`, `failed_version` set; the phone does not offer that version again), or show the menu.
+- Crash-loop counter: the phone counts boots in RTC memory (`RTC_NOINIT`); a boot that dies (panic, watchdog, brownout) before the 60 s mark adds one, any other start resets it. Three in a row write the request `menu` (mounting the card early; without a card the updater shows a 3 s notice, then runs flow 1) and switch to `factory`.
+- Bootloader key: `CONFIG_BOOTLOADER_FACTORY_RESET` with GPIO0 (IO0, volume up) held 3 s at power-on: the bootloader erases `otadata`, so `factory` runs, and the updater reads the flag (`bootloader_common_get_rtc_retain_mem_factory_reset_state()`) and shows the menu. A key held at the updater start does the same. The two firmwares must keep the same RTC retain-memory layout, so both builds carry the same bootloader options (`updater/sdkconfig.defaults` mirrors the phone's).
+- Channels: `update/<stable|beta>.json` on `main` (`https://raw.githubusercontent.com/ngttai/esp32p4c5_phone/main/update/<channel>.json`): `version`, `url` (the GitHub release asset `esp32p4c5_phone-app-<tag>.bin`), `size`, `sha256`, `min_updater`, optional `cable_only`, `notes_vi`, `notes_en`. A phone offers it when it is newer than the running version, not `failed_version`, not the skipped one, and `min_updater` <= `UC_UPDATER_PROTOCOL` (`uc_should_offer()`). Until there is a release the files hold the placeholder `v0.0.0`, which no phone offers; an empty file would be reported as a broken manifest.
+- Image checks (phone, updater and files copied by hand): `esp_image_header_t` chip ESP32-P4, chip revision inside `min_chip_rev_full` .. `max_chip_rev_full`, `esp_app_desc_t.project_name` = `phone`.
+
+Release rules:
+
+- Do not change the offsets or sizes of `nvs`, `otadata` and `factory` in a release.
+- A new partition table or bootloader, a new `esp_hosted` (the protocol with the running ESP32-C5 firmware) or a new `esp-sr` (matches the `model` partition) means `"cable_only": true`: the phone shows the notice and the link of the 16 MB image. `tools/release.sh` records the two versions from `dependencies.lock` in `release-notes-<tag>.txt`.
+- A new updater (`UC_UPDATER_PROTOCOL`) can only be installed by cable (it lives in `factory`); a phone that needs it sets `min_updater` higher.
+- The release build is a clean export with `version.txt` (ESP-IDF reads it when there is no `.git`); the build directories are separate from `build/`.
 
 ## Configuration
 

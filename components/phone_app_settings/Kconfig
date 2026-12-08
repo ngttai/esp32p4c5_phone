@@ -15,4 +15,10 @@ menu "Phone example"
             With the screen off the BSP stops the DSI stream, and the chip enters automatic light sleep whenever
             nothing holds a power management lock: audio playing (I2S), an SD or SDIO transfer, a PC on the
             USB-Serial-JTAG port (USJ_NO_AUTO_LS_ON_CONNECTION), the USB drive, second screen or USB camera.
+
+    config PHONE_UPDATE_CRASH_TEST
+        bool "Update crash test (test builds only)"
+        default n
+        help
+            test builds only: panic 20 s after the UI is up, before the 60 s confirm
 endmenu

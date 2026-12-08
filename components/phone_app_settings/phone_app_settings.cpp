@@ -1,6 +1,7 @@
 #include <algorithm>
 #include <atomic>
 #include <cmath>
+#include <cstdarg>
 #include <cstdio>
 #include <cstring>
 #include <ctime>
@@ -39,6 +40,7 @@
 #include "phone_sdbench.h"
 #include "phone_celltest.h"
 #include "phone_cell.h"
+#include "phone_update.h"
 #include "esp_flash.h"
 #include "esp_psram.h"
 #include "phone_lock.h"
@@ -69,6 +71,7 @@ enum Page {
     PAGE_CELL,
     PAGE_CELLULAR,
     PAGE_NAV,
+    PAGE_UPDATE,
     PAGE_COUNT,
 };
 
@@ -275,6 +278,7 @@ void on_pass_click(lv_event_t *e)
 void secrets_hide();
 
 void ensure_page(int page);
+void upd_page_enter();
 
 void show_page(int page)
 {
@@ -297,6 +301,9 @@ void show_page(int page)
         }
     }
     s_cur_page = page;
+    if (page == PAGE_UPDATE) {
+        upd_page_enter();
+    }
     secrets_hide();
     phone_cell_set_detail(page == PAGE_CELLULAR);
 }
@@ -1736,6 +1743,519 @@ void build_mem_page(lv_obj_t *root)
     sd_refresh();
 }
 
+/* ---- Software update page (Settings > Info > Software update): PLAN_OTA.md 4.8. The work is in phone_update.cpp
+ * (background tasks); this page only starts it and shows what the timer reads back (no LVGL call from a task). ---- */
+enum UpdConfirm { UCF_NONE, UCF_DL_4G, UCF_INSTALL, UCF_FILE, UCF_RESTORE };
+
+lv_obj_t *s_upd_row_val;            // value of the row on the main page (dot when something is new)
+lv_obj_t *s_upd_notice;
+lv_obj_t *s_upd_status;             // details under the rows: progress, notes, download errors (hidden when empty)
+lv_obj_t *s_upd_net_val, *s_upd_card_val;   // "Trên mạng" / "Trên thẻ nhớ" values
+lv_obj_t *s_upd_bar;
+lv_obj_t *s_upd_btn_check, *s_upd_btn_dl, *s_upd_btn_cancel, *s_upd_btn_inst, *s_upd_btn_prev;
+lv_obj_t *s_upd_list_cap, *s_upd_list_card;
+uc_channel_t s_upd_ch;              // the last check result (NEWER / BLOCKED / CURRENT)
+int s_upd_verdict;                  // PHONE_UPD_CHECK_*, 0 = no check yet
+bool s_upd_checking;
+bool s_upd_recheck;                 // the channel changed during a check: check again when it ends
+phone_update_scan_t s_upd_scan;
+bool s_upd_scan_have;
+bool s_upd_want_scan;
+bool s_upd_dl_was_busy;
+int s_upd_op_err;                   // last download / install / restore error
+UpdConfirm s_upd_confirm_kind;
+char s_upd_file[48];
+int s_upd_dot = -1;                 // what the main page row shows now (-1 = not drawn yet)
+
+void upd_show(lv_obj_t *o, bool show)
+{
+    if (!o) {
+        return;
+    }
+    if (show) {
+        lv_obj_remove_flag(o, LV_OBJ_FLAG_HIDDEN);
+    } else {
+        lv_obj_add_flag(o, LV_OBJ_FLAG_HIDDEN);
+    }
+}
+
+lv_obj_t *upd_button(lv_obj_t *parent, const char *text, uint32_t bg, lv_event_cb_t cb);
+
+/* Install / Restore-previous: the action on the first line (page font), the version on a second line in a
+ * smaller dimmed font, so a long dev version fits without shrinking the action text */
+lv_obj_t *upd_version_button(lv_obj_t *parent, const char *text, uint32_t bg, lv_event_cb_t cb)
+{
+    lv_obj_t *b = upd_button(parent, text, bg, cb);
+    lv_obj_set_height(b, 76);
+    lv_obj_set_flex_flow(b, LV_FLEX_FLOW_COLUMN);
+    lv_obj_set_flex_align(b, LV_FLEX_ALIGN_CENTER, LV_FLEX_ALIGN_CENTER, LV_FLEX_ALIGN_CENTER);
+    lv_obj_set_style_pad_row(b, 2, 0);
+    lv_obj_t *v = lv_label_create(b);
+    lv_label_set_text(v, "");
+    lv_obj_set_style_text_font(v, phone_font_by_size(16), 0);
+    lv_obj_set_style_text_color(v, lv_color_hex(COLOR_TEXT), 0);
+    lv_obj_set_style_text_opa(v, LV_OPA_80, 0);   // dimmed white: readable on the green and on the dark button
+    return b;
+}
+
+void upd_btn_version(lv_obj_t *btn, const char *version)
+{
+    if (btn) {
+        set_text_if_changed(lv_obj_get_child(btn, 1), version);
+    }
+}
+
+/* main page row: a red dot while a new version or a notice waits */
+void upd_row_sync()
+{
+    if (!s_upd_row_val) {
+        return;
+    }
+    const int dot = phone_update_indicator() ? 1 : 0;
+    if (dot == s_upd_dot) {
+        return;
+    }
+    s_upd_dot = dot;
+    lv_label_set_text_fmt(s_upd_row_val, "%s%s  " LV_SYMBOL_RIGHT, dot ? LV_SYMBOL_BULLET " " : "",
+                          dot ? T("Có mới", "New") : "");
+    lv_obj_set_style_text_color(s_upd_row_val, lv_color_hex(dot ? 0xFF453A : COLOR_SUB), 0);
+}
+
+void upd_start_download()
+{
+    s_upd_op_err = 0;
+    if (phone_update_download_start(&s_upd_ch)) {
+        s_upd_dl_was_busy = true;
+    } else {
+        s_upd_op_err = PHONE_UPD_E_BUSY;
+    }
+}
+
+void upd_start_check()
+{
+    if (s_upd_checking || phone_update_download_busy()) {
+        return;
+    }
+    s_upd_op_err = 0;
+    s_upd_verdict = 0;
+    s_upd_checking = phone_update_check_start(phone_update_beta());
+}
+
+void upd_dialog(const char *title, const char *body, const char *ok_text);
+
+void upd_do_confirmed()
+{
+    const UpdConfirm kind = s_upd_confirm_kind;
+    close_confirm();
+    s_upd_confirm_kind = UCF_NONE;
+    switch (kind) {
+    case UCF_DL_4G:
+        upd_start_download();
+        break;
+    case UCF_INSTALL:
+        s_upd_op_err = phone_update_install();          // restarts when it works
+        break;
+    case UCF_FILE:
+        s_upd_op_err = phone_update_install_file(s_upd_file);
+        break;
+    case UCF_RESTORE:
+        s_upd_op_err = phone_update_restore();
+        break;
+    default:
+        return;
+    }
+    if (s_upd_op_err) {
+        /* refused before the restart: say why where the user is looking */
+        upd_dialog(T("Chưa thể thực hiện", "Cannot do it now"), phone_update_err_text(s_upd_op_err), nullptr);
+        s_upd_op_err = 0;
+    }
+}
+
+/* Modal box on the top layer: title, body, then the ok button (when ok_text) and Cancel / Close.
+ * ok runs upd_do_confirmed() for s_upd_confirm_kind. */
+void upd_dialog(const char *title, const char *body, const char *ok_text)
+{
+    close_confirm();
+    s_confirm = lv_obj_create(lv_layer_top());
+    lv_obj_remove_style_all(s_confirm);
+    lv_obj_set_style_text_font(s_confirm, phone_font_by_size(20), 0);
+    lv_obj_set_size(s_confirm, LV_PCT(100), LV_PCT(100));
+    lv_obj_set_style_bg_color(s_confirm, lv_color_black(), 0);
+    lv_obj_set_style_bg_opa(s_confirm, LV_OPA_60, 0);
+    lv_obj_add_flag(s_confirm, LV_OBJ_FLAG_CLICKABLE);
+
+    lv_obj_t *box = lv_obj_create(s_confirm);
+    lv_obj_remove_style_all(box);
+    lv_obj_set_width(box, LV_PCT(88));
+    lv_obj_set_height(box, LV_SIZE_CONTENT);
+    lv_obj_set_style_bg_opa(box, LV_OPA_COVER, 0);
+    lv_obj_set_style_bg_color(box, lv_color_hex(COLOR_ROW), 0);
+    lv_obj_set_style_radius(box, 28, 0);
+    lv_obj_set_style_pad_all(box, 24, 0);
+    lv_obj_set_style_pad_row(box, 14, 0);
+    lv_obj_set_flex_flow(box, LV_FLEX_FLOW_COLUMN);
+    lv_obj_set_flex_align(box, LV_FLEX_ALIGN_CENTER, LV_FLEX_ALIGN_CENTER, LV_FLEX_ALIGN_CENTER);
+    lv_obj_remove_flag(box, LV_OBJ_FLAG_SCROLLABLE);
+    lv_obj_center(box);
+
+    lv_obj_t *t = lv_label_create(box);
+    lv_label_set_text(t, title);
+    lv_obj_set_style_text_font(t, phone_font_by_size(24), 0);
+    lv_obj_set_style_text_color(t, lv_color_hex(COLOR_TEXT), 0);
+    lv_obj_t *b = lv_label_create(box);
+    lv_obj_set_width(b, LV_PCT(100));
+    lv_label_set_text(b, body);
+    lv_obj_set_style_text_color(b, lv_color_hex(COLOR_SUB), 0);
+    if (ok_text) {
+        make_menu_btn(box, ok_text, COLOR_ACCENT, COLOR_TEXT, [](lv_event_t *) { upd_do_confirmed(); });
+    }
+    make_menu_btn(box, ok_text ? T("Hủy", "Cancel") : T("Đóng", "Close"), 0x2A333C, COLOR_SUB, [](lv_event_t *) {
+        close_confirm();
+        s_upd_confirm_kind = UCF_NONE;
+    });
+}
+
+void upd_confirm(UpdConfirm kind, const char *title, const char *body, const char *ok_text)
+{
+    upd_dialog(title, body, ok_text);
+    s_upd_confirm_kind = kind;
+}
+
+void on_upd_file(lv_event_t *e)
+{
+    const int idx = static_cast<int>(reinterpret_cast<intptr_t>(lv_event_get_user_data(e)));
+    if (idx < 0 || idx >= s_upd_scan.n) {
+        return;
+    }
+    snprintf(s_upd_file, sizeof(s_upd_file), "%s", s_upd_scan.bins[idx].name);
+    upd_confirm(UCF_FILE, T("Cài từ thẻ nhớ?", "Install from the card?"),
+                T("Máy khởi động vào trình cập nhật. Ở menu đó chọn \"Install from card\" "
+                  "(Cài từ thẻ nhớ), rồi giữ phím 1 giây để chọn.",
+                  "The phone restarts into the updater. In its menu pick \"Install from card\", "
+                  "then hold the key for 1 s to select."),
+                T("Mở trình cập nhật", "Open the updater"));
+}
+
+void upd_rebuild_list()
+{
+    if (!s_upd_list_card) {
+        return;
+    }
+    lv_obj_clean(s_upd_list_card);
+    for (int i = 0; i < s_upd_scan.n; i++) {
+        const phone_update_bin_t &b = s_upd_scan.bins[i];
+        lv_obj_t *row = grouped_row(s_upd_list_card, b.name, b.ok ? on_upd_file : nullptr,
+                                    reinterpret_cast<void *>(static_cast<intptr_t>(i)));
+        lv_obj_set_flex_grow(lv_obj_get_child(row, 0), 1);
+        lv_label_set_long_mode(lv_obj_get_child(row, 0), LV_LABEL_LONG_DOT);
+        lv_obj_t *r = lv_label_create(row);
+        lv_label_set_text_fmt(r, "%s  %u.%u MB", b.ok ? T("Cài", "Install") : T("Không hợp lệ", "Invalid"),
+                              static_cast<unsigned>(b.size / 1000000), static_cast<unsigned>(b.size % 1000000 / 100000));
+        lv_obj_set_style_text_color(r, lv_color_hex(b.ok ? COLOR_ACCENT : COLOR_SUB), 0);
+    }
+    group_end(s_upd_list_card);
+    upd_show(s_upd_list_cap, s_upd_scan.n > 0);
+    upd_show(s_upd_list_card, s_upd_scan.n > 0);
+}
+
+/* append to buf (cap bytes) at n, n stays inside the buffer */
+void upd_add(char *buf, size_t cap, int &n, const char *fmt, ...) __attribute__((format(printf, 4, 5)));
+void upd_add(char *buf, size_t cap, int &n, const char *fmt, ...)
+{
+    if (n < 0 || static_cast<size_t>(n) >= cap - 1) {
+        return;
+    }
+    va_list ap;
+    va_start(ap, fmt);
+    const int w = vsnprintf(buf + n, cap - n, fmt, ap);
+    va_end(ap);
+    if (w > 0) {
+        n += w;
+        if (static_cast<size_t>(n) > cap - 1) {
+            n = static_cast<int>(cap - 1);
+        }
+    }
+}
+
+/* text + buttons from the current state; set only when changed */
+void upd_render()
+{
+    if (!s_upd_status) {
+        return;
+    }
+    const bool busy = phone_update_download_busy();
+    const int prog = phone_update_download_progress();
+    const char *notes = phone_lang_get() == PHONE_LANG_VI ? s_upd_ch.notes_vi : s_upd_ch.notes_en;
+    char txt[1400];
+    char url[300];
+    txt[0] = '\0';
+    bool can_dl = false;
+    const bool have_ch = s_upd_verdict > 0 && s_upd_verdict != PHONE_UPD_CHECK_CURRENT;
+    const bool cable = have_ch && (s_upd_ch.cable_only || s_upd_ch.min_updater > UC_UPDATER_PROTOCOL);
+    const bool new_same = s_upd_scan_have && s_upd_scan.new_ok && have_ch &&
+                          strcmp(s_upd_scan.new_version, s_upd_ch.version) == 0;
+    const char *running = esp_app_get_description()->version;
+    /* the big Install button is for upgrades only; older / same / failed packages go through the file list or the
+     * updater menu */
+    const int vs_running = s_upd_scan.new_ok ? uc_version_compare(s_upd_scan.new_version, running) : 0;
+    const bool installable = s_upd_scan_have && s_upd_scan.new_ok && !s_upd_scan.new_failed && vs_running > 0 && !cable;
+
+    /* "Trên mạng" */
+    char net[96];
+    if (s_upd_checking) {
+        snprintf(net, sizeof(net), "%s", T("Đang kiểm tra…", "Checking…"));
+    } else if (s_upd_verdict == PHONE_UPD_CHECK_FAILED) {
+        snprintf(net, sizeof(net), "%s", T("Không kết nối được", "Cannot reach the server"));
+    } else if (s_upd_verdict == PHONE_UPD_CHECK_BAD) {
+        snprintf(net, sizeof(net), "%s", T("Dữ liệu lỗi", "Bad data"));
+    } else if (s_upd_verdict == PHONE_UPD_CHECK_CURRENT) {
+        snprintf(net, sizeof(net), "%s", T("Không có bản mới hơn", "Nothing newer"));
+    } else if (have_ch) {
+        snprintf(net, sizeof(net), "%s (%u.%u MB)", s_upd_ch.version, static_cast<unsigned>(s_upd_ch.size / 1000000),
+                 static_cast<unsigned>(s_upd_ch.size % 1000000 / 100000));
+    } else {
+        snprintf(net, sizeof(net), "%s", T("Chưa kiểm tra", "Not checked"));
+    }
+    set_text_if_changed(s_upd_net_val, net);
+
+    /* "Trên thẻ nhớ" */
+    char card[96];
+    if (!s_upd_scan_have) {
+        snprintf(card, sizeof(card), "…");
+    } else if (!s_upd_scan.card) {
+        snprintf(card, sizeof(card), "%s", T("Không có thẻ", "No card"));
+    } else if (s_upd_scan.new_ok) {
+        const char *why = installable                ? T("sẵn sàng cài", "ready to install")
+                          : s_upd_scan.new_failed    ? T("từng lỗi trên máy", "failed on this phone")
+                          : vs_running == 0          ? T("đang chạy bản này", "running this one")
+                          : vs_running < 0           ? T("cũ hơn bản đang chạy", "older than the running one")
+                                                     : T("cần cài qua cáp", "needs the USB cable");
+        snprintf(card, sizeof(card), "%s\n%s", s_upd_scan.new_version, why);
+    } else if (s_upd_scan.new_err != 0 && s_upd_scan.new_err != PHONE_UPD_E_NO_PKG) {
+        snprintf(card, sizeof(card), "%s", T("Gói lỗi", "Bad package"));
+    } else {
+        snprintf(card, sizeof(card), "%s", T("Không có gói", "No package"));
+    }
+    set_text_if_changed(s_upd_card_val, card);
+
+    /* details */
+    if (busy) {
+        snprintf(txt, sizeof(txt), T("Đang tải %s… %d%%\nMáy được giữ thức, có thể dừng và tiếp tục sau.",
+                                     "Downloading %s… %d%%\nThe phone stays awake; you can stop and continue later."),
+                 s_upd_ch.version, prog < 0 ? 0 : prog);
+    } else if (!s_upd_checking) {
+        int n = 0;
+        if (s_upd_op_err) {
+            upd_add(txt, sizeof(txt), n, "%s", phone_update_err_text(s_upd_op_err));
+        }
+        if (s_upd_verdict == PHONE_UPD_CHECK_FAILED) {
+            upd_add(txt, sizeof(txt), n, "%s%s", n ? "\n\n" : "",
+                    T("Xem mạng rồi bấm Kiểm tra lại.", "Check the network, then Check again."));
+        } else if (s_upd_verdict == PHONE_UPD_CHECK_BAD) {
+            upd_add(txt, sizeof(txt), n, "%s%s", n ? "\n\n" : "", phone_update_err_text(PHONE_UPD_E_PARSE));
+        } else if (have_ch && cable) {
+            if (!uc_full_image_url(&s_upd_ch, url, sizeof(url))) {
+                snprintf(url, sizeof(url), "%s", s_upd_ch.url);
+            }
+            upd_add(txt, sizeof(txt), n,
+                    T("%sBản %s cần cài qua cáp USB (không cập nhật được từ thẻ nhớ). Tải file 16 MB:\n%s",
+                      "%sVersion %s must be installed by USB cable (not from the card). Get the 16 MB file:\n%s"),
+                    n ? "\n\n" : "", s_upd_ch.version, url);
+        } else if (have_ch) {
+            if (s_upd_verdict == PHONE_UPD_CHECK_BLOCKED) {
+                upd_add(txt, sizeof(txt), n, "%s%s", n ? "\n\n" : "",
+                        T("Bản trên mạng từng không chạy được trên máy, nên không tự đề xuất. Vẫn có thể tải.",
+                          "The version online failed on the phone before, so it is not offered by itself. You can still download it."));
+            }
+            if (installable && !new_same && uc_version_compare(s_upd_ch.version, s_upd_scan.new_version) > 0) {
+                upd_add(txt, sizeof(txt), n, "%s%s", n ? "\n\n" : "",
+                        T("Gói trên thẻ cũ hơn bản trên mạng; tải về sẽ thay gói này.",
+                          "The package on the card is older than the one online; downloading replaces it."));
+            }
+            if (notes[0]) {
+                upd_add(txt, sizeof(txt), n, "%s%s", n ? "\n\n" : "", notes);
+            }
+            can_dl = !new_same;
+        }
+        if (s_upd_scan_have && s_upd_scan.card && !s_upd_scan.new_ok && s_upd_scan.new_err != 0 &&
+            s_upd_scan.new_err != PHONE_UPD_E_NO_PKG) {
+            upd_add(txt, sizeof(txt), n, "%snew.bin: %s", n ? "\n\n" : "", phone_update_err_text(s_upd_scan.new_err));
+        }
+    }
+    set_text_if_changed(s_upd_status, txt);
+    upd_show(s_upd_status, txt[0] != '\0');
+    if (busy && lv_bar_get_value(s_upd_bar) != (prog < 0 ? 0 : prog)) {
+        lv_bar_set_value(s_upd_bar, prog < 0 ? 0 : prog, LV_ANIM_OFF);
+    }
+    upd_show(s_upd_bar, busy);
+    upd_show(s_upd_btn_cancel, busy);
+    upd_show(s_upd_btn_check, !busy && !s_upd_checking);
+    upd_show(s_upd_btn_dl, can_dl && !busy && !s_upd_checking);
+    upd_show(s_upd_btn_inst, !busy && !s_upd_checking && installable);
+    upd_show(s_upd_btn_prev, !busy && !s_upd_checking && s_upd_scan_have && s_upd_scan.prev_ok);
+    if (s_upd_scan_have && s_upd_scan.new_ok) {
+        upd_btn_version(s_upd_btn_inst, s_upd_scan.new_version);
+    }
+    if (s_upd_scan_have && s_upd_scan.prev_ok) {
+        upd_btn_version(s_upd_btn_prev, s_upd_scan.prev_version);
+    }
+}
+
+/* page timer (500 ms): read back what the tasks finished */
+void upd_refresh()
+{
+    if (s_upd_checking) {
+        const int r = phone_update_check_take(&s_upd_ch);
+        if (r != PHONE_UPD_CHECK_IDLE && r != PHONE_UPD_CHECK_BUSY) {
+            s_upd_checking = false;
+            s_upd_verdict = r;
+            if (s_upd_recheck) {
+                s_upd_recheck = false;
+                upd_start_check();      // the result is for the old channel: dropped (verdict 0 again)
+            }
+            upd_row_sync();
+        }
+    }
+    const bool busy = phone_update_download_busy();
+    if (s_upd_dl_was_busy && !busy) {
+        const int p = phone_update_download_progress();
+        s_upd_op_err = p < 0 ? -p : 0;
+        s_upd_want_scan = true;                 // new.bin is there now (or the partial file is kept)
+    }
+    s_upd_dl_was_busy = busy;
+    if (s_upd_want_scan && phone_update_scan_start()) {
+        s_upd_want_scan = false;
+    }
+    if (phone_update_scan_take(&s_upd_scan)) {
+        s_upd_scan_have = true;
+        upd_rebuild_list();
+    }
+    const char *n = phone_update_notice_peek();
+    if (n) {
+        set_text_if_changed(s_upd_notice, n);
+        upd_show(s_upd_notice, true);
+        phone_update_notice_dismiss();          // shown: the page keeps the text
+        upd_row_sync();
+    }
+    upd_render();
+}
+
+void upd_page_enter()
+{
+    s_upd_want_scan = true;
+    s_upd_op_err = 0;
+    /* the page was left (or the app closed) while a job ran: pick its state up again */
+    const int r = phone_update_check_take(&s_upd_ch);
+    if (r == PHONE_UPD_CHECK_BUSY) {
+        s_upd_checking = true;
+    } else if (r != PHONE_UPD_CHECK_IDLE) {
+        s_upd_checking = false;
+        s_upd_verdict = r;
+    }
+    const int p = phone_update_download_progress();
+    if (p < 0 && !phone_update_download_busy()) {
+        s_upd_op_err = -p;
+    }
+    if (s_upd_verdict == 0 && !s_upd_checking && phone_update_net_kind() == 1) {
+        upd_start_check();                      // the JSON is a few hundred bytes: Wi-Fi only here
+    }
+    upd_refresh();
+}
+
+lv_obj_t *upd_button(lv_obj_t *parent, const char *text, uint32_t bg, lv_event_cb_t cb)
+{
+    lv_obj_t *b = make_menu_btn(parent, text, bg, COLOR_TEXT, cb);
+    lv_obj_add_flag(b, LV_OBJ_FLAG_HIDDEN);
+    return b;
+}
+
+/* key / value row whose value (font 16, right aligned) may wrap to a second line: version + state */
+lv_obj_t *upd_value_row(lv_obj_t *g, const char *key)
+{
+    lv_obj_t *v = kv_row(g, key);
+    lv_obj_set_style_text_font(v, phone_font_by_size(16), 0);
+    lv_obj_set_flex_grow(v, 1);
+    lv_obj_set_style_pad_left(v, 12, 0);
+    lv_label_set_long_mode(v, LV_LABEL_LONG_WRAP);
+    lv_obj_set_style_text_align(v, LV_TEXT_ALIGN_RIGHT, 0);
+    lv_label_set_text(v, "");
+    return v;
+}
+
+void build_update_page(lv_obj_t *root)
+{
+    lv_obj_t *p = make_page(root, T("Cập nhật phần mềm", "Software update"), PAGE_UPDATE);
+    s_upd_notice = make_text(p, "", 0x6FCF97);
+    lv_obj_add_flag(s_upd_notice, LV_OBJ_FLAG_HIDDEN);
+
+    lv_obj_t *g = make_group(p, T("Phiên bản", "Version"));
+    lv_obj_t *running = kv_row(g, T("Đang chạy", "Running"));
+    lv_label_set_text(running, esp_app_get_description()->version);
+    lv_obj_set_style_text_font(running, phone_font_by_size(16), 0);  // a dev version is long: keep it off the key
+    s_upd_net_val = upd_value_row(g, T("Trên mạng", "Online"));
+    s_upd_card_val = upd_value_row(g, T("Trên thẻ nhớ", "On the card"));
+    lv_obj_t *beta = switch_row(g, T("Kênh Beta (bản thử nghiệm)", "Beta channel (test builds)"), phone_update_beta(),
+                                [](lv_event_t *e) {
+        phone_update_set_beta(lv_obj_has_state(static_cast<lv_obj_t *>(lv_event_get_target(e)), LV_STATE_CHECKED));
+        s_upd_verdict = 0;
+        if (s_upd_checking) {
+            s_upd_recheck = true;       // the running check is for the other channel: run another after it
+        } else {
+            upd_start_check();
+        }
+        upd_row_sync();
+    });
+    (void)beta;
+    group_end(g);
+
+    g = make_group(p, T("Bản mới", "New version"));
+    lv_obj_set_style_pad_all(g, 16, 0);
+    lv_obj_set_style_pad_row(g, 12, 0);
+    s_upd_status = make_text(g, "", COLOR_TEXT);
+    s_upd_bar = lv_bar_create(g);
+    lv_obj_set_size(s_upd_bar, LV_PCT(100), 10);
+    lv_bar_set_range(s_upd_bar, 0, 100);
+    lv_obj_set_style_bg_color(s_upd_bar, lv_color_hex(0x2A333C), 0);
+    lv_obj_set_style_bg_color(s_upd_bar, lv_color_hex(COLOR_ACCENT), LV_PART_INDICATOR);
+    lv_obj_add_flag(s_upd_bar, LV_OBJ_FLAG_HIDDEN);
+
+    s_upd_btn_check = upd_button(p, T("Kiểm tra", "Check"), COLOR_ACCENT, [](lv_event_t *) { upd_start_check(); });
+    lv_obj_remove_flag(s_upd_btn_check, LV_OBJ_FLAG_HIDDEN);
+    s_upd_btn_dl = upd_button(p, T("Tải về", "Download"), COLOR_ACCENT, [](lv_event_t *) {
+        if (s_upd_verdict <= 0 || s_upd_ch.cable_only) {
+            return;
+        }
+        if (phone_update_net_kind() == 2) {
+            char body[160];
+            snprintf(body, sizeof(body), T("Đang dùng dữ liệu di động (4G). Gói cập nhật khoảng %u.%u MB.",
+                                           "You are on mobile data (4G). The update is about %u.%u MB."),
+                     static_cast<unsigned>(s_upd_ch.size / 1000000), static_cast<unsigned>(s_upd_ch.size % 1000000 / 100000));
+            upd_confirm(UCF_DL_4G, T("Tải qua 4G?", "Download over 4G?"), body, T("Tải về", "Download"));
+        } else {
+            upd_start_download();
+        }
+    });
+    s_upd_btn_cancel = upd_button(p, T("Dừng tải", "Stop"), 0x2A333C, [](lv_event_t *) { phone_update_download_cancel(); });
+    s_upd_btn_inst = upd_version_button(p, T("Cài đặt", "Install"), 0x27AE60, [](lv_event_t *) {
+        upd_confirm(UCF_INSTALL, T("Cài bản mới?", "Install the new version?"),
+                    T("Máy khởi động vào trình cập nhật và ghi phần mềm mới, mất vài phút. Đừng tắt máy hoặc rút thẻ nhớ.",
+                      "The phone restarts into the updater and writes the new software, taking a few minutes. "
+                      "Do not power off or remove the card."),
+                    T("Cài đặt", "Install"));
+    });
+    s_upd_btn_prev = upd_version_button(p, T("Về bản trước", "Restore previous"), 0x2A333C, [](lv_event_t *) {
+        upd_confirm(UCF_RESTORE, T("Về bản trước?", "Restore the previous version?"),
+                    T("Máy khởi động vào trình cập nhật và ghi lại bản đã sao lưu trên thẻ nhớ.",
+                      "The phone restarts into the updater and writes back the backup on the card."),
+                    T("Về bản trước", "Restore"));
+    });
+
+    s_upd_list_cap = make_caption(p, T("File .bin trên thẻ nhớ (chép tay)", ".bin files on the card (copied by hand)"));
+    s_upd_list_card = make_card(p);
+    upd_show(s_upd_list_cap, false);
+    upd_show(s_upd_list_card, false);
+}
+
 void on_timer(lv_timer_t *t)
 {
     if (s_scan_done.exchange(false)) {
@@ -1764,9 +2284,12 @@ void on_timer(lv_timer_t *t)
             }
         }
     }
+    upd_row_sync();
     if (s_cur_page == PAGE_WIFI) {
         refresh_wifi_status();
         refresh_saved();
+    } else if (s_cur_page == PAGE_UPDATE) {
+        upd_refresh();
     } else if (s_cur_page == PAGE_SOUND) {
         sync_sound_page();
     } else if (s_cur_page == PAGE_DISPLAY && !lv_obj_has_state(s_bri_slider, LV_STATE_PRESSED)) {
@@ -1934,7 +2457,7 @@ void on_tz_pick(lv_event_t *e)
 bool is_lazy(int page)
 {
     return page == PAGE_PASS || page == PAGE_TZ || page == PAGE_SPEED || page == PAGE_CELL || page == PAGE_CELLULAR ||
-           page == PAGE_MEM || page == PAGE_ABOUT;
+           page == PAGE_MEM || page == PAGE_ABOUT || page == PAGE_UPDATE;
 }
 
 void ensure_page(int page)
@@ -2003,6 +2526,9 @@ void ensure_page(int page)
     case PAGE_MEM:
         build_mem_page(root);
         break;
+    case PAGE_UPDATE:
+        build_update_page(root);
+        break;
     case PAGE_ABOUT: {
         lv_obj_t *about = make_page(root, T("Giới thiệu", "About"), PAGE_ABOUT);
         make_text(about, "KSDIY ESP32-P4C5", COLOR_TEXT);
@@ -2066,6 +2592,16 @@ void build_ui()
     memset(s_about_vals, 0, sizeof(s_about_vals));
     memset(s_batt_vals, 0, sizeof(s_batt_vals));
     s_pass_title = s_pass_ta = s_eye_lbl = nullptr;
+    s_upd_row_val = s_upd_notice = s_upd_status = s_upd_bar = nullptr;
+    s_upd_net_val = s_upd_card_val = nullptr;
+    s_upd_btn_check = s_upd_btn_dl = s_upd_btn_cancel = s_upd_btn_inst = s_upd_btn_prev = nullptr;
+    s_upd_list_cap = s_upd_list_card = nullptr;
+    s_upd_dot = -1;
+    s_upd_scan_have = false;
+    s_upd_verdict = 0;
+    s_upd_checking = false;
+    s_upd_recheck = false;
+    s_upd_confirm_kind = UCF_NONE;
     s_c5_ver_val = s_sd_val = nullptr;
     s_guard = nullptr;
     memset(s_lang_check, 0, sizeof(s_lang_check));
@@ -2116,6 +2652,8 @@ void build_ui()
     group_end(g);
 
     g = make_group(main_page, T("Thông tin", "Info"));
+    s_upd_row_val = group_row(g, LV_SYMBOL_REFRESH, 0x27AE60, T("Cập nhật phần mềm", "Software update"), nullptr, PAGE_UPDATE);
+    upd_row_sync();
     group_row(g, kIconInfo, 0x6B7785, T("Giới thiệu", "About"), nullptr, PAGE_ABOUT);
     group_end(g);
 
@@ -2337,12 +2875,14 @@ bool PhoneSettings::resume()
 /* in the background or closed: the serving cell is no longer read */
 bool PhoneSettings::pause()
 {
+    close_confirm();
     phone_cell_set_detail(false);
     return true;
 }
 
 bool PhoneSettings::close()
 {
+    close_confirm();
     phone_cell_set_detail(false);
     s_root = nullptr;           /* the core deletes the screen: no page is built on it any more */
     s_guard = nullptr;

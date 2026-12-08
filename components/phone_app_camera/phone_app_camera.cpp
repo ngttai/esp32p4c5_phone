@@ -41,6 +41,7 @@
 #include "linux/videodev2.h"
 #include "bsp/esp-bsp.h"
 #include "phone_frame.h"
+#include "phone_update.h"
 #include "lvgl.h"
 #include "esp_brookesia.hpp"
 #ifdef ESP_UTILS_LOG_TAG
@@ -811,6 +812,7 @@ void stop_worker()
     if (xSemaphoreTake(s_done, pdMS_TO_TICKS(10000)) != pdTRUE) {
         ESP_LOGE(TAG, "camera task did not stop in 10 s, restart");
         vTaskDelay(pdMS_TO_TICKS(500));   /* the log reaches the card */
+        phone_update_before_restart();
         esp_restart();
     }
     s_task = nullptr;

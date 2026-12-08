@@ -31,6 +31,7 @@
 /* system */
 #define PHONE_SD_SYSTEM             PHONE_SD_ROOT "/system"
 #define PHONE_SD_SDBENCH            PHONE_SD_SYSTEM "/sdbench.bin"
+#define PHONE_SD_UPDATE             PHONE_SD_SYSTEM "/update"   /* state.json, new.bin/json, previous.bin/json (updater) */
 
 /* where v0.1.0 kept them: still read when the new file is not there */
 #define PHONE_SD_OLD_RADIO_STATIONS     PHONE_SD_ROOT "/radio/stations.json"

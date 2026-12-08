@@ -20,6 +20,7 @@
 #include "phone_quick.h"
 #include "phone_cell.h"
 #include "phone_boot_splash.h"
+#include "phone_update.h"
 #include "nvs_flash.h"
 #include "esp_app_desc.h"
 #include "esp_log.h"
@@ -111,6 +112,8 @@ extern "C" void app_main(void)
 {
     log_levels_init();
     ESP_UTILS_LOGI("ESP32-P4 phone, firmware %s", esp_app_get_description()->version);
+    /* count this boot; a crash loop goes to the updater (OTA) */
+    phone_update_boot_early();
 
     /* NVS holds the settings app preferences (language, time zone, brightness, saved Wi-Fi) */
     esp_err_t err = nvs_flash_init();
@@ -282,6 +285,8 @@ extern "C" void app_main(void)
         }
         /* Everything is up: the splash fades out after its animation */
         phone_boot_splash_ready();
+        /* launcher is up: the 60 s timer that confirms a new image starts */
+        phone_update_boot_ui_ready();
 
         /* Create a timer to update the clock and the Wi-Fi icon */
         lv_timer_create([](lv_timer_t *t) {

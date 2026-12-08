@@ -2,6 +2,7 @@
 #include "phone_redact.h"
 #include "phone_cell.h"
 #include "phone_locale.h"
+#include "phone_update.h"
 #include "phone_lock.h"
 #include <atomic>
 #include <cstdio>
@@ -402,6 +403,7 @@ void worker(void *)
             if (dead_since && esp_timer_get_time() - dead_since >= DEAD_RESTART_US && phone_lock_is_locked()) {
                 ESP_LOGE(TAG, "the Wi-Fi chip still does not answer: restart");
                 vTaskDelay(pdMS_TO_TICKS(500));
+                phone_update_before_restart();
                 esp_restart();
             }
         }

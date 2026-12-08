@@ -1,4 +1,5 @@
 #include "phone_frame.h"
+#include "phone_update.h"
 
 #include <atomic>
 #include "bsp/esp-bsp.h"
@@ -38,6 +39,7 @@ esp_err_t phone_ppa_srm(ppa_client_handle_t client, ppa_srm_oper_config_t *op)
         ESP_LOGE(TAG, "PPA hung: no result in %u ms (task %s), restart", static_cast<unsigned>(PPA_TIMEOUT_MS),
                  pcTaskGetName(nullptr));
         vTaskDelay(pdMS_TO_TICKS(500));   /* the log reaches the card */
+        phone_update_before_failure_restart();
         esp_restart();
     }
     vSemaphoreDelete(done);
