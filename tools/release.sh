@@ -130,6 +130,12 @@ for c in "$SRC/sdkconfig" "$SRC/updater/sdkconfig"; do
         echo "$c: CONFIG_BOOTLOADER_DATA_FACTORY_RESET lists nvs" >&2; exit 1
     fi
 done
+# test hooks (sdkconfig.crashtest) never go into a release
+for o in CONFIG_PHONE_UPDATE_CRASH_TEST CONFIG_PHONE_UPDATE_URL_OVERRIDE; do
+    if grep -E "^$o=y" "$SRC/sdkconfig" >/dev/null; then
+        echo "$SRC/sdkconfig: $o=y is a test build option, not for a release" >&2; exit 1
+    fi
+done
 for f in "$BP/phone.bin" "$BU/updater.bin" "$BP/bootloader/bootloader.bin" "$BP/partition_table/partition-table.bin" \
          "$BP/ota_data_initial.bin" "$BP/srmodels/srmodels.bin" "$BP/flasher_args.json"; do
     [ -f "$f" ] || { echo "missing build output $f" >&2; exit 1; }

@@ -21,4 +21,11 @@ menu "Phone example"
         default n
         help
             test builds only: panic 20 s after the UI is up, before the 60 s confirm
+
+    config PHONE_UPDATE_URL_OVERRIDE
+        bool "Update channel URL from the card (test builds only)"
+        default n
+        help
+            test builds only: the first line of system/update/channel_url.txt on the card replaces the update
+            channel URL (plain http allowed). Never in a release: tools/release.sh refuses it.
 endmenu

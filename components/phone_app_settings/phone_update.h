@@ -140,7 +140,7 @@ bool phone_update_scan_take(phone_update_scan_t *out);
  *  Returns 0 never in practice (the phone restarts); else a phone_upd_err_t. */
 int phone_update_install(void);
 /** A *.bin copied by hand: checks its header, then goes to the updater menu (request "menu"); the user picks
- *  "Cai goi tren the" there. Same return as phone_update_install. */
+ *  "Install from card" there. Same return as phone_update_install. */
 int phone_update_install_file(const char *name);
 /** previous.bin back (request "restore"). Same return. */
 int phone_update_restore(void);

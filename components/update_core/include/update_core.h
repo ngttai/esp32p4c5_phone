@@ -50,13 +50,20 @@ uc_img_result_t uc_image_check(const uint8_t *head, size_t len, uint16_t chip_id
                                uint16_t chip_rev_full, const char *project);
 
 typedef struct {
-    char request[12];        /* "", "install", "restore" */
+    char request[12];        /* "", "install", "restore", "file", "menu" */
     char result[16];
     char failed_version[32];
     int tries;
+    /* Probation marker (state.json "probation_sha", 64 hex): sha256 of the image the updater is writing / has just
+     * written to ota_0. When that image is then ABORTED (reset before the phone confirmed it) the updater restores
+     * previous.bin by itself; any other ABORTED image gets the menu. The updater clears it when it starts the phone
+     * by hand. Readers that only change other fields keep it (parse -> write round trip). */
+    bool probation;
+    uint8_t probation_sha[32];
 } uc_state_t;
 
-/* All fields optional; missing ones are left empty/0. */
+/* All fields optional; missing ones are left empty/0. A "probation_sha" that is not 64 hex chars is ignored
+ * (probation = false) rather than failing the whole state. */
 bool uc_state_parse(const char *json, uc_state_t *out);
 /* Returns bytes written (excluding NUL) or -1 if len is too small. */
 int uc_state_write(const uc_state_t *s, char *buf, size_t len);

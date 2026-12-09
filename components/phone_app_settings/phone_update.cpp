@@ -74,11 +74,14 @@ constexpr uint32_t PHASE_MOUNTING = 1;
 /* survives a software reset; garbage after power-on (checked by the magic and the reset reason) */
 RTC_NOINIT_ATTR boot_rtc_t s_rtc;
 
-std::atomic<bool> s_pending{false};
+std::atomic<bool> s_pending{false};          /* running image is PENDING_VERIFY and not confirmed yet */
 std::atomic<int64_t> s_confirm_at_us{0};           /* esp_timer time of the 60 s confirm while s_pending */
 std::atomic<bool> s_pending_at_boot{false};  /* the image was PENDING_VERIFY when the launcher came up */
 std::timed_mutex s_confirm_lock;            /* held while the otadata write of a confirm is running */
-constexpr const char *HOLD_WHO = "update";   /* phone_storage_hold name */         /* running image is PENDING_VERIFY and not confirmed yet */
+/* a restart waits this long for a confirm another task is writing: covers a worst-case otadata sector erase + write */
+constexpr int CONFIRM_WAIT_RESTART_MS = 2000;
+constexpr int CONFIRM_WAIT_TIMER_MS = 200;
+constexpr const char *HOLD_WHO = "update";   /* phone_storage_hold name */
 std::atomic<bool> s_ui_ready{false};
 std::atomic<bool> s_hk_started{false};
 std::atomic<bool> s_reboot_requested{false}; /* a request was written: housekeeping must not touch state.json */
@@ -217,10 +220,12 @@ bool is_bad(const esp_partition_t *running)
 }
 
 /* true when the image is confirmed or never needed it; false when the confirm failed (or timed out waiting for
- * another task that is confirming): the caller then neither clears the counter nor starts housekeeping */
-bool confirm_now(const char *who)
+ * another task that is confirming): the caller then neither clears the counter nor starts housekeeping.
+ * wait_ms: how long to wait for a confirm another task is writing (a restart must not cut that write) */
+bool confirm_now(const char *who, int wait_ms)
 {
-    if (!s_confirm_lock.try_lock_for(std::chrono::milliseconds(200))) {
+    if (!s_confirm_lock.try_lock_for(std::chrono::milliseconds(wait_ms))) {
+        ESP_LOGW(TAG, "confirm (%s): another confirm still running after %d ms", who, wait_ms);
         return !s_pending;
     }
     bool ok = true;
@@ -280,7 +285,8 @@ bool new_pkg_is_running()
            strcmp(pkg.version, esp_app_get_description()->version) == 0;
 }
 
-/* One-shot task, only while the image is confirmed. Rules (phone-reqs.md): clear any request, tries 0, result
+/* One-shot task, only while the image is confirmed. Rules (phone-reqs.md): clear any request, tries 0, probation
+ * marker, result
  * "installed" when this boot is the install, delete new.* only when it is the running image, keep failed_version
  * until the notice was taken. */
 void housekeeping_task(void *)
@@ -304,6 +310,12 @@ void housekeeping_task(void *)
             }
             if (st.tries != 0) {
                 st.tries = 0;
+                dirty = true;
+            }
+            if (st.probation) {
+                /* confirmed: the updater's "just installed" marker is spent; a stale one must not auto-restore a
+                 * later hand-started run of this image */
+                st.probation = false;
                 dirty = true;
             }
             if (dirty && write_state(&st) != ESP_OK) {
@@ -376,7 +388,7 @@ void clear_notice_task(void *arg)
 /* esp_timer task: no file I/O here */
 void confirm_timer_cb(void *)
 {
-    if (!confirm_now("60 s")) {
+    if (!confirm_now("60 s", CONFIRM_WAIT_TIMER_MS)) {
         return;                         /* still pending: keep the counter, no housekeeping */
     }
     clear_counter();
@@ -493,7 +505,7 @@ extern "C" void phone_update_boot_ui_ready(void)
 
 extern "C" void phone_update_before_restart(void)
 {
-    if (s_ui_ready && !confirm_now("restart")) {
+    if (s_ui_ready && !confirm_now("restart", CONFIRM_WAIT_RESTART_MS)) {
         return;                         /* confirm failed: the next reset rolls back, the counter keeps counting */
     }
     clear_counter();
@@ -597,8 +609,10 @@ namespace {
 constexpr const char *CHANNEL_URL_FMT = "https://raw.githubusercontent.com/ngttai/esp32p4c5_phone/main/update/%s.json";
 /* distinct literals: phone_storage_hold() compares the pointers, so a shared one would release another task's hold */
 constexpr const char *HOLD_DL = "upd-dl";
+#ifdef CONFIG_PHONE_UPDATE_URL_OVERRIDE
 constexpr const char *HOLD_CHK = "upd-chk";
 constexpr const char *CHANNEL_OVERRIDE_FILE = PHONE_SD_UPDATE "/channel_url.txt";   /* test-only hook */
+#endif
 constexpr const char *HOLD_SCAN = "upd-scan";
 constexpr size_t CHANNEL_MAX = 6 * 1024;
 constexpr size_t DL_CHUNK = 32 * 1024;
@@ -815,7 +829,8 @@ int run_check(bool beta, uc_channel_t *ch)
     phone_pm_hold(true);
     char url[256];
     snprintf(url, sizeof(url), CHANNEL_URL_FMT, beta ? "beta" : "stable");
-    {   /* test-only: channel_url.txt on the card replaces the channel URL (plain http allowed) */
+#ifdef CONFIG_PHONE_UPDATE_URL_OVERRIDE
+    {   /* test builds only: channel_url.txt on the card replaces the channel URL (plain http allowed) */
         char line[256] = "";
         {
             std::lock_guard<std::mutex> g(s_file_lock);
@@ -844,6 +859,7 @@ int run_check(bool beta, uc_channel_t *ch)
             ESP_LOGW(TAG, "channel URL overridden by card file: %s", url);
         }
     }
+#endif
     char *body = static_cast<char *>(heap_caps_malloc(CHANNEL_MAX, MALLOC_CAP_SPIRAM));
     esp_http_client_handle_t c = nullptr;
     int status = 0;

@@ -5,8 +5,10 @@
  *   2. state.json request "install" -> check new.bin -> battery -> tries -> back up ota_0 -> write -> read back ->
  *      esp_ota_set_boot_partition(ota_0) -> result "installed" -> restart. Request "restore" is the same from
  *      previous.bin without the backup.
- *   3. ota_0 ABORTED/INVALID -> restore previous.bin when it checks out (result "restored", failed_version), else menu.
- *   4. Menu: Run phone / Install from card / Restore previous / Retry new version, or the copy-a-file instructions.
+ *   3. ota_0 ABORTED/INVALID -> restore previous.bin by itself only when the updater has just written that very image
+ *      (probation marker in state.json = its sha256) and previous.bin checks out and is a different image (result
+ *      "restored", failed_version); otherwise the menu, which then never runs the phone by itself.
+ *   4. Menu: Run phone / Install from card / Restore previous / Run this version again, or the copy-a-file instructions.
  * Writes only ota_0 (esp_partition_*) and otadata (esp_ota_set_boot_partition). Never nvs, phy_init, model.
  */
 #include "upd_flow.h"
@@ -98,6 +100,7 @@ static void phase(const char *en, bool writes)
     screen(l, writes ? 4 : 1);
     on_progress(0);
     ESP_LOGI(TAG, "phase: %s", en);
+    upd_trace_phase(en);
 }
 
 static bool ota0_bad_state(void)
@@ -160,7 +163,7 @@ static void state_load(void)
 
 static esp_err_t state_save(void)
 {
-    char buf[256];
+    char buf[384];
     if (!c.sd_ok) {
         return UPD_ERR_SD;
     }
@@ -271,6 +274,7 @@ static int scan_files(char names[MAX_FILES][NAME_LEN])
 static next_t error_menu(const char *en, const char *detail)
 {
     ESP_LOGE(TAG, "error: %s (%s)", en, detail ? detail : "");
+    upd_trace_phase(en);
     const char *hdr[] = {en, detail, NULL};
     const char *items[3];
     next_t map[3];
@@ -337,6 +341,7 @@ static next_t battery_gate(void)
             ESP_LOGW(TAG, "low battery: deep sleep");
             const char *l[] = {"Powering off (low battery)"};
             screen(l, 1);
+            upd_trace_phase("deep sleep");
             upd_sd_unmount();
             vTaskDelay(pdMS_TO_TICKS(1000));
             esp_deep_sleep_start();
@@ -353,6 +358,7 @@ static next_t battery_gate(void)
 static void restart_now(void)
 {
     ESP_LOGI(TAG, "restart");
+    upd_trace_phase("restart");
     vTaskDelay(pdMS_TO_TICKS(500));
     esp_restart();
 }
@@ -362,12 +368,21 @@ static void probe(void);
 /* One attempt. Restarts on success; returns the error menu's answer on failure. */
 static next_t run_phone_once(void)
 {
+    bool dirty = false;
     if (c.st.request[0]) {
         /* the user chose the phone instead of the pending request: drop it so it is not retried silently */
         c.st.request[0] = '\0';
         if (!c.st.result[0]) {
             strcpy(c.st.result, "cancelled");
         }
+        dirty = true;
+    }
+    if (c.st.probation) {
+        /* started by hand, not just installed: a reset before the phone confirms it shows the menu, no auto restore */
+        c.st.probation = false;
+        dirty = true;
+    }
+    if (dirty) {
         state_save();
     }
     const char *l[] = {"Starting phone..."};
@@ -517,7 +532,14 @@ static next_t flash_from_card(act_t act, const char *bin, const uc_pkg_t *pkg)
     }
     if (c.st.tries + 1 > MAX_TRIES) {
         ESP_LOGE(TAG, "tries %d: giving up", c.st.tries);
-        c.st.request[0] = '\0';  /* not retried on the next boot; the phone shows the result */
+        /* not retried on the next boot; the phone shows the result. With otadata blank (an earlier try erased it,
+         * step 5a) request "file" keeps the "ota_0 failed" marker alive (ota0_known_failed needs a request), so a
+         * failed image that is still intact is never the menu's timeout default; decide() shows the menu for it. */
+        if (c.has_entry) {
+            c.st.request[0] = '\0';
+        } else {
+            strcpy(c.st.request, "file");
+        }
         strcpy(c.st.result, "gave_up");
         state_save();
         const char *hdr[] = {"Tried 3 times, stopped", NULL, NULL};
@@ -536,6 +558,11 @@ static next_t flash_from_card(act_t act, const char *bin, const uc_pkg_t *pkg)
         /* A_INSTALL_FILE: marks the action as in flight; a resume never installs automatically (decide -> menu) */
         strcpy(c.st.request, "file");
     }
+    /* Probation: this image (sha256 = want, the bytes about to be written) gets an automatic restore of previous.bin
+     * if it is ABORTED before the phone confirms it. Set now, before any flash write, so a lost result save at step 7
+     * still leaves it on probation. */
+    c.st.probation = true;
+    memcpy(c.st.probation_sha, want, 32);
     /* a stale request being resumed has tries >= 2 here (the interrupted attempt already counted) */
     s_deliberate = act != A_AUTO_RESTORE && c.st.tries == 1;
     /* Step 5a erases otadata and with it the ABORTED/INVALID marker; keep "ota_0 failed" on the card instead so
@@ -695,7 +722,8 @@ static act_t menu(void)
     uc_pkg_t pkg;
     const int nfiles = c.ota0 ? scan_files(names) : 0;
     const bool prev_ok = pkg_quick_ok(F_PREV_BIN, F_PREV_JSON, &pkg);
-    const bool retry_new = ota0_known_failed() && c.image_ok && !prev_ok;
+    /* a failed but intact ota_0 can be started again by an explicit choice (never by the timeout: not runnable) */
+    const bool retry_new = ota0_known_failed() && c.image_ok;
 
     enum { M_RUN, M_INSTALL, M_RESTORE, M_RETRY_NEW };
     const char *items[4];
@@ -715,7 +743,7 @@ static act_t menu(void)
         map[n++] = M_RESTORE;
     }
     if (retry_new) {
-        items[n] = "Retry new version";
+        items[n] = "Run this version again";
         map[n++] = M_RETRY_NEW;
     }
     if (n == 0) {
@@ -724,7 +752,8 @@ static act_t menu(void)
     }
     char ver[UPD_SCREEN_COLS + 1];
     snprintf(ver, sizeof(ver), "Phone: %.22s", c.ota0_version[0] ? c.ota0_version : "-");
-    const char *hdr[] = {ver, ota0_known_failed() ? "This version failed" : NULL, NULL};
+    const char *hdr[] = {ver, ota0_known_failed() ? "Stopped before 60 s check" : NULL, NULL};
+    upd_trace_phase("menu");
     int k = map[upd_menu_hdr(hdr, 3, items, n, timeout, def)];
     ESP_LOGI(TAG, "menu: %d", k);
     switch (k) {
@@ -774,43 +803,63 @@ static void capture_failed_version(void)
     }
 }
 
+/*
+ * ota_0 is ABORTED/INVALID: reset or failure before the phone confirmed it. previous.bin is written back by itself only
+ * when the updater has just written this very image (probation marker = its sha256; set for install, file and restore
+ * actions, cleared when the phone is started by hand) and previous.bin checks out and is a different image. Anything
+ * else (a good image started by hand and reset during its trial, previous.bin == this image, no previous.bin) gets
+ * the menu, where this image is not runnable, so nothing is started or written without a choice.
+ */
+/* The image on probation failed and is not restored by itself: record it for the phone (notice, not offered again)
+ * and spend the marker, so the next boot goes straight to the menu without writing again. Best effort. */
+static void record_probation_failed(void)
+{
+    c.st.request[0] = '\0';
+    c.st.probation = false;
+    snprintf(c.st.failed_version, sizeof(c.st.failed_version), "%s", c.ota0_version);
+    strcpy(c.st.result, "failed");
+    state_save();
+}
+
+static act_t aborted_action(void)
+{
+    if (!c.st.probation || !c.image_ok) {
+        ESP_LOGW(TAG, "ota_0 (%s) failed, not on probation: menu", c.ota0_version);
+        return A_MENU;
+    }
+    uint8_t sha[32];
+    phase("Checking failed app", false);
+    esp_err_t err = upd_flash_sha256_part(c.ota0, c.image_len, sha, on_progress);
+    if (err != ESP_OK) {
+        ESP_LOGE(TAG, "sha256 of ota_0: %s: menu", esp_err_to_name(err));
+        return A_MENU;
+    }
+    if (memcmp(sha, c.st.probation_sha, 32) != 0) {
+        ESP_LOGW(TAG, "ota_0 (%s) failed, not the image on probation: menu", c.ota0_version);
+        return A_MENU;
+    }
+    uc_pkg_t prev;
+    if (!pkg_quick_ok(F_PREV_BIN, F_PREV_JSON, &prev)) {
+        ESP_LOGW(TAG, "ota_0 (%s) failed, no previous.bin: menu", c.ota0_version);
+        record_probation_failed();
+        return A_MENU;
+    }
+    if (prev.size == c.image_len && memcmp(prev.sha256, sha, 32) == 0) {
+        ESP_LOGW(TAG, "ota_0 (%s) failed and previous.bin is the same image: menu", c.ota0_version);
+        record_probation_failed();
+        return A_MENU;
+    }
+    capture_failed_version();
+    ESP_LOGW(TAG, "ota_0 (%s) failed on probation: restoring %s", s_failed, prev.version);
+    return A_AUTO_RESTORE;  /* request/failed_version are persisted at its tries step */
+}
+
 static act_t decide(void)
 {
-    uc_pkg_t pkg;
-    /* A leftover "install" (result not saved after a successful install) must not reinstall the version that has
-     * just failed: if ota_0 is marked failed and holds exactly new.bin, treat new.bin as the failed version. */
-    if (ota0_bad_state() && strcmp(c.st.request, "install") == 0 && c.sd_ok) {
-        esp_err_t err = pkg_load(F_NEW_JSON, &pkg);
-        uint8_t sha[32];
-        bool match = false;
-        if (err == ESP_OK && pkg.size <= c.ota0->size) {
-            phase("Checking failed app", false);
-            err = upd_flash_sha256_part(c.ota0, pkg.size, sha, on_progress);
-            match = err == ESP_OK && memcmp(sha, pkg.sha256, 32) == 0;
-        } else if (err != UPD_ERR_SD) {
-            err = ESP_OK;  /* no / bad new.json: the install itself reports it */
-        }
-        if (err != ESP_OK) {
-            /* cannot tell whether new.bin is the failed version: never fall through to installing it */
-            next_t n = fail("Cannot check failed app", err);
-            if (n == N_RETRY) {
-                return A_AUTO;
-            }
-            return A_MENU;  /* Run phone is never offered here: ota_0 is ABORTED/INVALID */
-        }
-        if (match) {
-            ESP_LOGW(TAG, "stale install request: %s is in ota_0 and failed", pkg.version);
-            snprintf(s_failed, sizeof(s_failed), "%s", pkg.version);
-            uc_pkg_t prev;
-            if (pkg_quick_ok(F_PREV_BIN, F_PREV_JSON, &prev)) {
-                return A_AUTO_RESTORE;  /* request/failed_version are persisted at its tries step */
-            }
-            c.st.request[0] = '\0';
-            snprintf(c.st.failed_version, sizeof(c.st.failed_version), "%s", pkg.version);
-            strcpy(c.st.result, "failed");
-            state_save();
-            return A_MENU;
-        }
+    /* First, before any request: a leftover request (result not saved after an install, or an attempt cut before
+     * step 5a) must never reinstall the image that has just failed. */
+    if (ota0_bad_state()) {
+        return aborted_action();
     }
     if (strcmp(c.st.request, "install") == 0) {
         return A_INSTALL_NEW;
@@ -825,14 +874,6 @@ static act_t decide(void)
     if (strcmp(c.st.request, "menu") == 0) {
         c.st.request[0] = '\0';
         state_save();
-        return A_MENU;
-    }
-    if (ota0_known_failed()) {
-        if (pkg_quick_ok(F_PREV_BIN, F_PREV_JSON, &pkg)) {
-            capture_failed_version();
-            ESP_LOGW(TAG, "ota_0 (%s) failed: restoring %s", s_failed, pkg.version);
-            return A_AUTO_RESTORE;
-        }
         return A_MENU;
     }
     if (!c.has_entry && c.image_ok && !ota0_known_failed()) {
@@ -851,8 +892,18 @@ static act_t decide(void)
 void upd_flow_run(bool manual)
 {
     act_t act = manual ? A_MENU : A_AUTO;
+    bool clear_marker = manual;
     for (;;) {
         probe();
+        if (clear_marker) {
+            clear_marker = false;
+            if (c.st.probation) {
+                /* entered by hand (Vol+): what the menu then starts is not "just installed" */
+                ESP_LOGI(TAG, "manual entry: probation marker cleared");
+                c.st.probation = false;
+                state_save();
+            }
+        }
         switch (act) {
         case A_AUTO:
             act = decide();

@@ -138,10 +138,10 @@ static bool get_size(const cJSON *root, uint32_t *out)
     return true;
 }
 
-/* "sha256": exactly 64 hex chars, either case */
-static bool get_sha256(const cJSON *root, uint8_t out[32])
+/* `key`: exactly 64 hex chars, either case. `out` may be partly written when this returns false. */
+static bool get_sha256_key(const cJSON *root, const char *key, uint8_t out[32])
 {
-    const cJSON *h = cJSON_GetObjectItemCaseSensitive(root, "sha256");
+    const cJSON *h = cJSON_GetObjectItemCaseSensitive(root, key);
     if (!cJSON_IsString(h) || !h->valuestring || strlen(h->valuestring) != 64) return false;
     for (int i = 0; i < 32; i++) {
         int hi = hex_val(h->valuestring[2 * i]), lo = hex_val(h->valuestring[2 * i + 1]);
@@ -149,6 +149,23 @@ static bool get_sha256(const cJSON *root, uint8_t out[32])
         out[i] = (uint8_t)((hi << 4) | lo);
     }
     return true;
+}
+
+/* "sha256": exactly 64 hex chars, either case */
+static bool get_sha256(const cJSON *root, uint8_t out[32])
+{
+    return get_sha256_key(root, "sha256", out);
+}
+
+/* 32 bytes -> 64 lowercase hex chars + NUL */
+static void sha_hex(const uint8_t sha[32], char hex[65])
+{
+    static const char hx[] = "0123456789abcdef";
+    for (int i = 0; i < 32; i++) {
+        hex[2 * i] = hx[sha[i] >> 4];
+        hex[2 * i + 1] = hx[sha[i] & 0xF];
+    }
+    hex[64] = '\0';
 }
 
 bool uc_channel_parse(const char *json, uc_channel_t *out)
@@ -241,6 +258,8 @@ bool uc_state_parse(const char *json, uc_state_t *out)
     if (ok) {
         const cJSON *t = cJSON_GetObjectItemCaseSensitive(root, "tries");
         if (cJSON_IsNumber(t)) s.tries = t->valueint < 0 ? 0 : t->valueint;
+        s.probation = get_sha256_key(root, "probation_sha", s.probation_sha);
+        if (!s.probation) memset(s.probation_sha, 0, sizeof s.probation_sha);
     }
     cJSON_Delete(root);
     if (!ok) return false;
@@ -257,6 +276,11 @@ int uc_state_write(const uc_state_t *s, char *buf, size_t len)
                  cJSON_AddStringToObject(o, "result", s->result) &&
                  cJSON_AddStringToObject(o, "failed_version", s->failed_version) &&
                  cJSON_AddNumberToObject(o, "tries", s->tries);
+    if (added && s->probation) {
+        char hex[65];
+        sha_hex(s->probation_sha, hex);
+        added = cJSON_AddStringToObject(o, "probation_sha", hex) != NULL;
+    }
     char *txt = added ? cJSON_PrintUnformatted(o) : NULL;
     cJSON_Delete(o);
     if (!txt) return -1;
@@ -293,13 +317,8 @@ int uc_pkg_write(const uc_pkg_t *p, char *buf, size_t len)
     if (!p || !buf || len == 0 || p->size == 0) return -1;
     size_t vlen = strnlen(p->version, sizeof p->version);
     if (vlen == 0 || vlen == sizeof p->version) return -1;
-    static const char hx[] = "0123456789abcdef";
     char hex[65];
-    for (int i = 0; i < 32; i++) {
-        hex[2 * i] = hx[p->sha256[i] >> 4];
-        hex[2 * i + 1] = hx[p->sha256[i] & 0xF];
-    }
-    hex[64] = '\0';
+    sha_hex(p->sha256, hex);
     cJSON *o = cJSON_CreateObject();
     if (!o) return -1;
     bool added = cJSON_AddStringToObject(o, "version", p->version) &&

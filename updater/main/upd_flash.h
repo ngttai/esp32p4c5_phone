@@ -87,6 +87,14 @@ esp_err_t upd_flash_file_to_part(const char *path, uint32_t len, const esp_parti
  */
 esp_err_t upd_flash_read_text(const char *path, size_t max, char **out);
 
+/**
+ * Trace kept in RTC_NOINIT memory (magic-checked) so that the next boot can tell where an unexpected reset hit:
+ * the last phase name and the byte offset reached by the copy loops below (offset 0 outside them).
+ * upd_trace_report() logs the previous boot's trace with esp_reset_reason() and starts a fresh one.
+ */
+void upd_trace_report(void);
+void upd_trace_phase(const char *phase);
+
 /** Write `text` to "<path>.part", fsync, then replace `path` with it (remove + rename: FAT cannot rename over). */
 esp_err_t upd_flash_write_text(const char *path, const char *text);
 

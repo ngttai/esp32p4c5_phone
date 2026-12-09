@@ -166,6 +166,43 @@ static int test_state(void)
     CHECK(uc_state_parse("{}", &e));                /* all fields optional */
     CHECK(e.request[0] == 0 && e.tries == 0);
     CHECK(!uc_state_parse("garbage", &e));
+    CHECK(!e0.probation && !p.probation);           /* absent marker */
+    CHECK(strstr(buf, "probation") == NULL || n < 0); /* not written when unset */
+
+    /* probation marker round trip (worst-case lengths must fit the updater's 384-byte buffer) */
+    uc_state_t m = {0}, q;
+    strcpy(m.request, "restore");
+    strcpy(m.result, "gave_up");
+    memset(m.failed_version, 'v', sizeof m.failed_version - 1);
+    m.tries = 2147483647;
+    m.probation = true;
+    for (int i = 0; i < 32; i++) m.probation_sha[i] = (uint8_t)(0xA0 + i);
+    char big[384];
+    n = uc_state_write(&m, big, sizeof big);
+    CHECK(n > 0 && n < (int)sizeof big);
+    CHECK(strstr(big, "\"probation_sha\":\"a0a1a2") != NULL);
+    CHECK(uc_state_parse(big, &q));
+    CHECK(q.probation && memcmp(q.probation_sha, m.probation_sha, 32) == 0 && q.tries == m.tries &&
+          strcmp(q.request, m.request) == 0 && strcmp(q.failed_version, m.failed_version) == 0);
+    /* a reader that changes only other fields keeps the marker (what the phone does) */
+    q.request[0] = '\0';
+    q.tries = 0;
+    CHECK(uc_state_write(&q, big, sizeof big) > 0 && uc_state_parse(big, &q) && q.probation &&
+          memcmp(q.probation_sha, m.probation_sha, 32) == 0);
+    /* clearing it removes it */
+    q.probation = false;
+    CHECK(uc_state_write(&q, big, sizeof big) > 0 && strstr(big, "probation") == NULL);
+    CHECK(uc_state_parse(big, &q) && !q.probation);
+    /* uppercase hex accepted; bad marker ignored, rest of the state kept */
+    CHECK(uc_state_parse("{\"request\":\"install\",\"probation_sha\":"
+                         "\"A0A1A2A3A4A5A6A7A8A9AAABACADAEAFB0B1B2B3B4B5B6B7B8B9BABBBCBDBEBF\"}", &q) &&
+          q.probation && memcmp(q.probation_sha, m.probation_sha, 32) == 0);
+    CHECK(uc_state_parse("{\"request\":\"install\",\"probation_sha\":\"a0a1\"}", &q) && !q.probation &&
+          strcmp(q.request, "install") == 0);
+    CHECK(uc_state_parse("{\"tries\":1,\"probation_sha\":"
+                         "\"g0a1a2a3a4a5a6a7a8a9aaabacadaeafb0b1b2b3b4b5b6b7b8b9babbbcbdbebf\"}", &q) &&
+          !q.probation && q.tries == 1);
+    CHECK(uc_state_parse("{\"probation_sha\":5}", &q) && !q.probation);
     CHECK(UC_UPDATER_PROTOCOL == 1);
     return 0;
 }

@@ -8,9 +8,11 @@
 #include <unistd.h>
 
 #include "esp_app_format.h"
+#include "esp_attr.h"
 #include "esp_image_format.h"
 #include "esp_log.h"
 #include "esp_ota_ops.h"
+#include "esp_system.h"
 #include "hal/efuse_hal.h"
 #include "psa/crypto.h"
 
@@ -21,6 +23,60 @@ static const char *TAG = "upd";
 /* One shared chunk buffer in internal RAM (not the stack, not PSRAM: flash writes run with the cache disabled),
  * cache-line aligned so the SD driver can DMA a whole chunk without its bounce buffer */
 static uint8_t s_buf[UPD_CHUNK] __attribute__((aligned(128)));
+
+/* -------------------------------------------------------------------------------------------------------- trace */
+
+#define TRACE_MAGIC 0x55504454u  /* "UPDT" */
+
+typedef struct {
+    uint32_t magic;
+    uint32_t offset;     /* bytes done by the copy loop of `phase` */
+    char phase[32];
+} trace_t;
+
+RTC_NOINIT_ATTR static trace_t s_trace;
+
+static const char *reset_name(esp_reset_reason_t r)
+{
+    switch (r) {
+    case ESP_RST_POWERON:   return "power-on";
+    case ESP_RST_EXT:       return "external pin";
+    case ESP_RST_SW:        return "software";
+    case ESP_RST_PANIC:     return "panic";
+    case ESP_RST_INT_WDT:   return "interrupt watchdog";
+    case ESP_RST_TASK_WDT:  return "task watchdog";
+    case ESP_RST_WDT:       return "other watchdog";
+    case ESP_RST_DEEPSLEEP: return "deep sleep";
+    case ESP_RST_BROWNOUT:  return "brownout";
+    case ESP_RST_SDIO:      return "sdio";
+    case ESP_RST_USB:       return "usb";
+    case ESP_RST_JTAG:      return "jtag";
+    case ESP_RST_EFUSE:     return "efuse";
+    case ESP_RST_PWR_GLITCH: return "power glitch";
+    case ESP_RST_CPU_LOCKUP: return "cpu lockup";
+    default:                return "unknown";
+    }
+}
+
+void upd_trace_report(void)
+{
+    const esp_reset_reason_t r = esp_reset_reason();
+    if (s_trace.magic == TRACE_MAGIC) {
+        s_trace.phase[sizeof(s_trace.phase) - 1] = '\0';
+        ESP_LOGI(TAG, "reset reason %d (%s); previous boot ended in phase '%s' at offset %lu", (int)r, reset_name(r),
+                 s_trace.phase, (unsigned long)s_trace.offset);
+    } else {
+        ESP_LOGI(TAG, "reset reason %d (%s); no trace from a previous boot", (int)r, reset_name(r));
+    }
+    upd_trace_phase("start");
+}
+
+void upd_trace_phase(const char *phase)
+{
+    s_trace.magic = TRACE_MAGIC;
+    s_trace.offset = 0;
+    snprintf(s_trace.phase, sizeof(s_trace.phase), "%s", phase ? phase : "");
+}
 
 /* ------------------------------------------------------------------------------------------------------- helpers */
 
@@ -300,6 +356,7 @@ esp_err_t upd_flash_part_to_file(const esp_partition_t *p, uint32_t len, const c
             err = UPD_ERR_SD;
         }
         off += n;
+        s_trace.offset = off;
         progress(&h, off, len);
     }
     if (file_sync_close(f) != ESP_OK && err == ESP_OK) {
@@ -347,6 +404,7 @@ esp_err_t upd_flash_file_to_part(const char *path, uint32_t len, const esp_parti
             ESP_LOGE(TAG, "flash %s at 0x%lx: %s", p->label, (unsigned long)off, esp_err_to_name(err));
         }
         off += n;
+        s_trace.offset = off;
         progress(&h, off, len);
     }
     fclose(f);
