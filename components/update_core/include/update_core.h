@@ -60,10 +60,15 @@ typedef struct {
      * by hand. Readers that only change other fields keep it (parse -> write round trip). */
     bool probation;
     uint8_t probation_sha[32];
+    /* state.json "start_sha" (64 hex): sha256 of the valid image that was in ota_0 when the updater started the
+     * pending install/restore (has_start = false when ota_0 held no valid image). A resumed request whose ota_0 is
+     * neither this image nor the probation image was replaced by a cable flash: the updater drops the request. */
+    bool has_start;
+    uint8_t start_sha[32];
 } uc_state_t;
 
-/* All fields optional; missing ones are left empty/0. A "probation_sha" that is not 64 hex chars is ignored
- * (probation = false) rather than failing the whole state. */
+/* All fields optional; missing ones are left empty/0. A "probation_sha" / "start_sha" that is not 64 hex chars is
+ * ignored (probation / has_start = false) rather than failing the whole state. */
 bool uc_state_parse(const char *json, uc_state_t *out);
 /* Returns bytes written (excluding NUL) or -1 if len is too small. */
 int uc_state_write(const uc_state_t *s, char *buf, size_t len);

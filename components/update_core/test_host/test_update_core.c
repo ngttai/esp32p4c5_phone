@@ -177,6 +177,8 @@ static int test_state(void)
     m.tries = 2147483647;
     m.probation = true;
     for (int i = 0; i < 32; i++) m.probation_sha[i] = (uint8_t)(0xA0 + i);
+    m.has_start = true;
+    for (int i = 0; i < 32; i++) m.start_sha[i] = (uint8_t)(0x10 + i);
     char big[384];
     n = uc_state_write(&m, big, sizeof big);
     CHECK(n > 0 && n < (int)sizeof big);
@@ -184,6 +186,8 @@ static int test_state(void)
     CHECK(uc_state_parse(big, &q));
     CHECK(q.probation && memcmp(q.probation_sha, m.probation_sha, 32) == 0 && q.tries == m.tries &&
           strcmp(q.request, m.request) == 0 && strcmp(q.failed_version, m.failed_version) == 0);
+    CHECK(strstr(big, "\"start_sha\":\"101112") != NULL);
+    CHECK(q.has_start && memcmp(q.start_sha, m.start_sha, 32) == 0);
     /* a reader that changes only other fields keeps the marker (what the phone does) */
     q.request[0] = '\0';
     q.tries = 0;
@@ -203,6 +207,14 @@ static int test_state(void)
                          "\"g0a1a2a3a4a5a6a7a8a9aaabacadaeafb0b1b2b3b4b5b6b7b8b9babbbcbdbebf\"}", &q) &&
           !q.probation && q.tries == 1);
     CHECK(uc_state_parse("{\"probation_sha\":5}", &q) && !q.probation);
+    /* start marker: absent / bad -> has_start false, independent of the probation marker */
+    CHECK(!e0.has_start && !p.has_start && strstr(buf, "start_sha") == NULL);
+    CHECK(uc_state_parse("{\"request\":\"install\",\"tries\":1,\"start_sha\":\"1011\"}", &q) && !q.has_start &&
+          q.tries == 1);
+    q.has_start = true;
+    memcpy(q.start_sha, m.start_sha, 32);
+    CHECK(uc_state_write(&q, big, sizeof big) > 0 && uc_state_parse(big, &q) && q.has_start && !q.probation &&
+          memcmp(q.start_sha, m.start_sha, 32) == 0);
     CHECK(UC_UPDATER_PROTOCOL == 1);
     return 0;
 }

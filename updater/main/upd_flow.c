@@ -563,6 +563,13 @@ static next_t flash_from_card(act_t act, const char *bin, const uc_pkg_t *pkg)
      * still leaves it on probation. */
     c.st.probation = true;
     memcpy(c.st.probation_sha, want, 32);
+    /* Start marker: the valid image ota_0 holds now. A resume accepts only this image or the probation one in ota_0;
+     * anything else was flashed by cable since, and decide() drops the request instead of overwriting it. */
+    c.st.has_start = false;
+    if (c.image_ok) {
+        phase("Checking current app", false);
+        c.st.has_start = upd_flash_sha256_part(c.ota0, c.image_len, c.st.start_sha, on_progress) == ESP_OK;
+    }
     /* a stale request being resumed has tries >= 2 here (the interrupted attempt already counted) */
     s_deliberate = act != A_AUTO_RESTORE && c.st.tries == 1;
     /* Step 5a erases otadata and with it the ABORTED/INVALID marker; keep "ota_0 failed" on the card instead so
@@ -589,9 +596,7 @@ static next_t flash_from_card(act_t act, const char *bin, const uc_pkg_t *pkg)
         } else if (ota0_known_failed()) {
             ESP_LOGW(TAG, "ota_0 marked failed: previous.bin kept");
         } else {
-            phase("Checking current app", false);
-            bool same = size <= c.ota0->size && upd_flash_sha256_part(c.ota0, size, got, on_progress) == ESP_OK &&
-                        memcmp(got, want, 32) == 0;
+            bool same = c.st.has_start && c.image_len == size && memcmp(c.st.start_sha, want, 32) == 0;
             if (same) {
                 ESP_LOGW(TAG, "ota_0 already holds this image: backup skipped");
             } else {
@@ -854,12 +859,48 @@ static act_t aborted_action(void)
     return A_AUTO_RESTORE;  /* request/failed_version are persisted at its tries step */
 }
 
+/*
+ * A pending install/restore that the updater already started (tries > 0) while ota_0 now holds a valid image that is
+ * neither the one it started from (start marker) nor the one it was writing (probation marker): someone flashed ota_0
+ * by cable after the attempt was cut (rescue with flash_args / the 16 MB image, flash_dev.sh). A fresh phone request
+ * (tries 0) and an image known to have failed are not this case.
+ */
+static bool request_replaced_by_cable(void)
+{
+    if ((strcmp(c.st.request, "install") != 0 && strcmp(c.st.request, "restore") != 0) || c.st.tries <= 0 ||
+        !c.image_ok || ota0_known_failed()) {
+        return false;
+    }
+    uint8_t sha[32];
+    phase("Checking current app", false);
+    if (upd_flash_sha256_part(c.ota0, c.image_len, sha, on_progress) != ESP_OK) {
+        ESP_LOGE(TAG, "sha256 of ota_0 failed: request kept");
+        return false;
+    }
+    if ((c.st.probation && memcmp(sha, c.st.probation_sha, 32) == 0) ||
+        (c.st.has_start && memcmp(sha, c.st.start_sha, 32) == 0)) {
+        return false;  /* the image the attempt started from or was writing: a power loss, resume it */
+    }
+    return true;
+}
+
 static act_t decide(void)
 {
     /* First, before any request: a leftover request (result not saved after an install, or an attempt cut before
      * step 5a) must never reinstall the image that has just failed. */
     if (ota0_bad_state()) {
         return aborted_action();
+    }
+    if (request_replaced_by_cable()) {
+        /* never overwrite a cable rescue with a leftover install, nor restore over it without a backup */
+        ESP_LOGW(TAG, "request '%s' (try %d): ota_0 (%s) was flashed by cable since, request dropped",
+                 c.st.request, c.st.tries, c.ota0_version);
+        c.st.request[0] = '\0';
+        c.st.tries = 0;
+        c.st.probation = false;
+        c.st.has_start = false;
+        strcpy(c.st.result, "cancelled");
+        state_save();  /* best effort: if it is lost, the same check runs again next boot */
     }
     if (strcmp(c.st.request, "install") == 0) {
         return A_INSTALL_NEW;

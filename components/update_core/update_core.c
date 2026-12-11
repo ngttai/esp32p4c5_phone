@@ -260,6 +260,8 @@ bool uc_state_parse(const char *json, uc_state_t *out)
         if (cJSON_IsNumber(t)) s.tries = t->valueint < 0 ? 0 : t->valueint;
         s.probation = get_sha256_key(root, "probation_sha", s.probation_sha);
         if (!s.probation) memset(s.probation_sha, 0, sizeof s.probation_sha);
+        s.has_start = get_sha256_key(root, "start_sha", s.start_sha);
+        if (!s.has_start) memset(s.start_sha, 0, sizeof s.start_sha);
     }
     cJSON_Delete(root);
     if (!ok) return false;
@@ -280,6 +282,11 @@ int uc_state_write(const uc_state_t *s, char *buf, size_t len)
         char hex[65];
         sha_hex(s->probation_sha, hex);
         added = cJSON_AddStringToObject(o, "probation_sha", hex) != NULL;
+    }
+    if (added && s->has_start) {
+        char hex[65];
+        sha_hex(s->start_sha, hex);
+        added = cJSON_AddStringToObject(o, "start_sha", hex) != NULL;
     }
     char *txt = added ? cJSON_PrintUnformatted(o) : NULL;
     cJSON_Delete(o);
