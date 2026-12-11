@@ -208,7 +208,7 @@ void wifi_scan()
     }
     lv_obj_clean(s_wifi_list);
     set_list_empty(true);
-    if (!phone_net_ready()) {
+    if (!phone_net_radio_on()) {
         lv_label_set_text(s_wifi_status, T("Wi-Fi đang khởi tạo…", "Wi-Fi is starting…"));
         return;
     }
@@ -1045,7 +1045,9 @@ void refresh_wifi_list()
 {
     /* Fetch every record (the C5 frees its list on this call), then keep the strongest 20 */
     uint16_t n = 0;
-    esp_wifi_scan_get_ap_num(&n);
+    if (phone_net_radio_on()) {     /* Wi-Fi switched off while the scan ran: the C5 has no list */
+        esp_wifi_scan_get_ap_num(&n);
+    }
     s_aps.assign(n, wifi_ap_record_t{});
     if (n == 0 || esp_wifi_scan_get_ap_records(&n, s_aps.data()) != ESP_OK) {
         n = 0;

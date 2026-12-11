@@ -34,6 +34,8 @@ void phone_net_disconnect(void);
 void phone_net_enable(void);
 /** The Wi-Fi switch (Settings, quick settings): kept across a restart (NVS key "wifi"), then disconnect or enable. */
 void phone_net_set_enabled(bool on);
+/** Wi-Fi running on the C5 (started, not stopped because Wi-Fi is off): esp_wifi calls other than start are answered. */
+bool phone_net_radio_on(void);
 /** Wi-Fi on for the user: true until phone_net_disconnect(), again after phone_net_enable(). */
 bool phone_net_is_enabled(void);
 /** Number of saved networks (0..5). */

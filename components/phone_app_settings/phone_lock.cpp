@@ -85,7 +85,7 @@ int user_brightness()
 
 void wifi_power_save(bool on)
 {
-    if (phone_net_ready()) {
+    if (phone_net_radio_on()) {
         esp_wifi_set_ps(on ? WIFI_PS_MAX_MODEM : WIFI_PS_MIN_MODEM);
     }
 }

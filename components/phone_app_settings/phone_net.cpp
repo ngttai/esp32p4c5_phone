@@ -64,6 +64,7 @@ char s_c5_ver[16];                // written once before s_c5_ver_ok is set
 std::atomic<bool> s_c5_ver_ok{false};
 std::atomic<bool> s_auto{false};
 std::atomic<bool> s_enabled{true};    // Wi-Fi on for the user (Settings switch, quick settings tile)
+std::atomic<bool> s_radio{true};      // esp_wifi started on the C5 (stopped while Wi-Fi is off: saves its radio)
 char s_pend_ssid[33] = {};       // user-entered credentials, saved only after GOT_IP
 char s_pend_pass[65] = {};
 std::atomic<bool> s_user_op{false};
@@ -181,6 +182,32 @@ void start_attempt(int idx)
         esp_wifi_set_config(WIFI_IF_STA, &cfg);
         esp_wifi_connect();
     }
+}
+
+/* Wi-Fi off for the user: stop Wi-Fi on the C5 (esp_wifi_stop) */
+void radio_off()
+{
+    if (!s_radio.exchange(false)) {
+        return;
+    }
+    const esp_err_t err = esp_wifi_stop();
+    if (err != ESP_OK) {
+        ESP_LOGW(TAG, "Wifi stop: %s", esp_err_to_name(err));
+    }
+    ESP_LOGI(TAG, "Wifi radio off");
+}
+
+/* Wi-Fi on again: start it on the C5; STA_START follows */
+void radio_on()
+{
+    if (s_radio.exchange(true)) {
+        return;
+    }
+    const esp_err_t err = esp_wifi_start();
+    if (err != ESP_OK) {
+        ESP_LOGW(TAG, "Wifi start: %s", esp_err_to_name(err));
+    }
+    ESP_LOGI(TAG, "Wifi radio on");
 }
 
 void on_time_sync(struct timeval *)
@@ -322,6 +349,7 @@ bool wifi_start()
     } else {
         s_enabled = false;
         ESP_LOGI(TAG, "Wifi off (switched off before the restart)");
+        radio_off();
     }
     return true;
 }
@@ -466,6 +494,11 @@ extern "C" bool phone_net_c5_version(char *out, size_t len)
     return true;
 }
 
+extern "C" bool phone_net_radio_on(void)
+{
+    return s_ready && s_radio;
+}
+
 extern "C" bool phone_net_is_enabled(void)
 {
     return s_enabled;
@@ -483,6 +516,7 @@ extern "C" void phone_net_disconnect(void)
         s_st.wifi_connecting = false;   /* no DISCONNECTED event when it was only trying */
     }
     phone_cell_wifi_changed();          /* Wi-Fi off by the user: mobile data at once */
+    radio_off();
 }
 
 extern "C" void phone_net_pause_auto(void)
@@ -490,7 +524,9 @@ extern "C" void phone_net_pause_auto(void)
     s_user_op = true;
     s_auto = false;
     esp_timer_stop(s_retry);
-    esp_wifi_disconnect();
+    if (s_radio) {
+        esp_wifi_disconnect();
+    }
     Lock l;
     s_st.wifi_connecting = false;
 }
@@ -511,6 +547,7 @@ extern "C" void phone_net_enable(void)
     if (!s_ready) {
         return;
     }
+    radio_on();
     bool go;
     {
         Lock l;
@@ -625,6 +662,7 @@ extern "C" void phone_net_connect(const char *ssid, const char *pass)
     }
     s_enabled = true;                   /* the user picked a network: Wi-Fi is on (4G goes back to standby) */
     phone_pref_set("wifi", 1);
+    radio_on();
     esp_timer_stop(s_retry);
     wifi_config_t cfg = {};
     {
