@@ -39,6 +39,7 @@ constexpr int CRITICAL_PCT = 2;
 constexpr int CRITICAL_MV = 3300;
 constexpr int CRITICAL_READS = 3;            // consecutive readings (15 s), so a load dip does not power off
 constexpr int CRITICAL_COUNTDOWN_S = 10;
+constexpr int CRITICAL_GRACE_S = 5;          // the countdown not done this long after its end: power off from here
 
 lv_obj_t *s_menu;
 lv_obj_t *s_card;
@@ -50,6 +51,7 @@ int s_countdown_left;
 bool s_warned[sizeof(LOW_WARN_PCT) / sizeof(LOW_WARN_PCT[0])];
 int s_critical_reads;
 bool s_critical_shown;
+int64_t s_critical_since;          // esp_timer time the countdown was shown
 
 portMUX_TYPE s_lock = portMUX_INITIALIZER_UNLOCKED;
 bsp_battery_info_t s_battery;      // guarded by s_lock
@@ -307,12 +309,20 @@ void check_low_battery(const bsp_battery_info_t &b)
     if (s_critical_reads >= CRITICAL_READS) {
         if (!s_critical_shown) {
             s_critical_shown = true;
+            s_critical_since = esp_timer_get_time();
             ESP_LOGW(TAG, "Battery critical: %d%% %u mV", b.percent, b.voltage_mv);
             phone_lock_wake();
             if (bsp_display_lock(1000)) {
                 show_critical();
                 bsp_display_unlock();
             }
+        } else if (esp_timer_get_time() - s_critical_since > (CRITICAL_COUNTDOWN_S + CRITICAL_GRACE_S) * 1000000LL) {
+            /* The countdown runs in LVGL, which stops when the screen is turned off with the power key: power off
+             * from here, so the PMIC does not cut the power at an empty battery (SD card writes) */
+            ESP_LOGW(TAG, "Battery empty, countdown did not end: power off");
+            phone_update_before_restart();
+            bsp_power_off();
+            ESP_LOGE(TAG, "Power off failed");
         }
         return;
     }
