@@ -24,14 +24,14 @@ dependencies:
       type: local
     version: 0.6.0-beta2
   esp32p4c5_bsp:
-    component_hash: 95b42c1e5498be357365155d4175e237778dee29e7541b1695d5223fa10f6d5d
+    component_hash: 2aa2185038eb3cc8ab211c40babc115ace629f9e0556428f1d4a00e63e9dde25
     dependencies:
     - name: idf
       version: '>=6.1'
     - git: https://github.com/ngttai/esp32p4c5_bsp.git
       name: esp_lcd
       path: bsp/esp_lcd
-      version: 9a9fcc491e6af5e40962f909adfe2294e948b37a
+      version: b46dfcb0cdb251efddfee45ae86372ac1fe1e726
     - name: lvgl/lvgl
       public: true
       version: ^9
@@ -67,7 +67,7 @@ dependencies:
       type: git
     targets:
     - esp32p4
-    version: 9a9fcc491e6af5e40962f909adfe2294e948b37a
+    version: b46dfcb0cdb251efddfee45ae86372ac1fe1e726
   esp_lcd:
     component_hash: dd549cb7f9ff8d2104ab855855d7f55e7a9656617452b6914c90e0390c603e1b
     dependencies:
@@ -79,7 +79,7 @@ dependencies:
       type: git
     targets:
     - esp32p4
-    version: 9a9fcc491e6af5e40962f909adfe2294e948b37a
+    version: b46dfcb0cdb251efddfee45ae86372ac1fe1e726
   espressif/button:
     component_hash: 26345e8700d3c6435925f9a8f246d224f9c1b99f937c243fe400844eec514b4a
     dependencies:
@@ -198,7 +198,7 @@ dependencies:
       type: service
     version: 2.6.2
   espressif/esp_audio_effects:
-    component_hash: 93d14a226329ee4e6b3ccf6c6c49efdff563e03ab80df3ae21281c89d1ea02cc
+    component_hash: fee5de9f83ff3bae36b43b022c2aaadbd8127040876c35931fb70b4fb481ef1e
     dependencies:
     - name: espressif/gmf_fft
       registry_url: https://components.espressif.com
@@ -207,7 +207,7 @@ dependencies:
     source:
       registry_url: https://components.espressif.com
       type: service
-    version: 1.4.5
+    version: 1.4.6
   espressif/esp_audio_simple_player:
     component_hash: b87434a8d6197b232bd32b6149f66db9c28c2c373943ab3bf92983265abb6af2
     dependencies:
@@ -899,6 +899,6 @@ direct_dependencies:
 - espressif2022/image_player
 - idf
 - lvgl/lvgl
-manifest_hash: a241d22cfe891cbd55beede12372a8b11701f03adcb402b65fe500651e3e09bc
+manifest_hash: 0d091d59baeda786f10035730787d0b46f5b00478ae217f2c1283711ffb2e1bf
 target: esp32p4
 version: 3.0.0
