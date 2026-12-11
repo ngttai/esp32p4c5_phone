@@ -23,6 +23,7 @@
 #include "freertos/task.h"
 #include "bsp/esp-bsp.h"
 #include "esp_hosted.h"
+#include "driver/gpio.h"
 
 #define TAG "ph.wifi"
 
@@ -64,7 +65,10 @@ char s_c5_ver[16];                // written once before s_c5_ver_ok is set
 std::atomic<bool> s_c5_ver_ok{false};
 std::atomic<bool> s_auto{false};
 std::atomic<bool> s_enabled{true};    // Wi-Fi on for the user (Settings switch, quick settings tile)
-std::atomic<bool> s_radio{true};      // esp_wifi started on the C5 (stopped while Wi-Fi is off: saves its radio)
+std::atomic<bool> s_radio{true};      // Wi-Fi running on the C5 (stopped or the C5 held in reset while Wi-Fi is off)
+std::atomic<bool> s_connect_on{false}; // phone_net_connect() while the radio was off: connect to s_pend_* once it is on
+TaskHandle_t s_worker;                 // turns the radio on and off (bringing the C5 back takes seconds)
+SemaphoreHandle_t s_sta_stopped;       // given on WIFI_EVENT_STA_STOP
 char s_pend_ssid[33] = {};       // user-entered credentials, saved only after GOT_IP
 char s_pend_pass[65] = {};
 std::atomic<bool> s_user_op{false};
@@ -184,30 +188,81 @@ void start_attempt(int idx)
     }
 }
 
-/* Wi-Fi off for the user: stop Wi-Fi on the C5 (esp_wifi_stop) */
+/* Wi-Fi off for the user (CONFIG_PHONE_WIFI_OFF_C5): stop Wi-Fi on the C5, or also tear ESP-Hosted down and hold the
+ * C5 in reset. Nothing may be sent to it afterwards: a failed SDIO write makes ESP-Hosted restart the board. */
 void radio_off()
 {
     if (!s_radio.exchange(false)) {
         return;
     }
+    xSemaphoreTake(s_sta_stopped, 0);
     const esp_err_t err = esp_wifi_stop();
     if (err != ESP_OK) {
         ESP_LOGW(TAG, "Wifi stop: %s", esp_err_to_name(err));
     }
+    /* the C5 sends DISCONNECTED and STA_STOP afterwards; esp_netif takes the STA netif down on STA_STOP (an
+     * interface left up is added a second time on the next STA_START: lwIP asserts) */
+    if (err == ESP_OK && xSemaphoreTake(s_sta_stopped, pdMS_TO_TICKS(2000)) != pdTRUE) {
+        ESP_LOGW(TAG, "Wifi stop: no STA_STOP event");
+    }
+    {
+        Lock l;
+        s_st.wifi_connected = false;    /* also when the DISCONNECTED event got lost */
+        s_st.wifi_connecting = false;
+        s_st.rssi = 0;
+        s_st.ip[0] = '\0';
+    }
+    phone_cell_wifi_changed();
+#if CONFIG_PHONE_WIFI_OFF_C5_RESET
+    esp_hosted_deinit();
+    const auto rst = static_cast<gpio_num_t>(CONFIG_ESP_HOSTED_SDIO_GPIO_RESET_SLAVE);
+    gpio_set_direction(rst, GPIO_MODE_OUTPUT);
+    gpio_set_level(rst, 0);         /* low = reset (esp_hosted drives it high again on connect) */
+    ESP_LOGI(TAG, "Wifi radio off, C5 held in reset");
+#else
     ESP_LOGI(TAG, "Wifi radio off");
+#endif
 }
 
-/* Wi-Fi on again: start it on the C5; STA_START follows */
-void radio_on()
+/* Wi-Fi on again: bring the C5 back if it was held in reset, then start Wi-Fi; STA_START follows. Worker task only. */
+bool radio_on()
 {
-    if (s_radio.exchange(true)) {
-        return;
+    if (s_radio) {
+        return true;
     }
-    const esp_err_t err = esp_wifi_start();
+    const int64_t t0 = esp_timer_get_time();
+    esp_err_t err = ESP_OK;
+#if CONFIG_PHONE_WIFI_OFF_C5_RESET
+    if (esp_hosted_init() != ESP_OK || esp_hosted_connect_to_slave() != ESP_OK) {
+        ESP_LOGE(TAG, "Wifi on: the C5 does not come back");
+        return false;
+    }
+    const wifi_init_config_t cfg = WIFI_INIT_CONFIG_DEFAULT();
+    err = esp_wifi_init(&cfg);
+    if (err == ESP_OK) {
+        err = esp_wifi_set_mode(WIFI_MODE_STA);
+    }
+    if (err == ESP_OK) {
+        esp_wifi_set_band_mode(WIFI_BAND_MODE_AUTO);
+    }
+#endif
+    if (err == ESP_OK) {
+        err = esp_wifi_start();
+    }
     if (err != ESP_OK) {
-        ESP_LOGW(TAG, "Wifi start: %s", esp_err_to_name(err));
+        ESP_LOGE(TAG, "Wifi on: %s", esp_err_to_name(err));
+        return false;
     }
-    ESP_LOGI(TAG, "Wifi radio on");
+    s_radio = true;
+    ESP_LOGI(TAG, "Wifi radio on (%d ms)", static_cast<int>((esp_timer_get_time() - t0) / 1000));
+    return true;
+}
+
+void wake_worker()
+{
+    if (s_worker) {
+        xTaskNotifyGive(s_worker);
+    }
 }
 
 void on_time_sync(struct timeval *)
@@ -233,7 +288,9 @@ void sntp_start_once()
 void on_event(void *, esp_event_base_t base, int32_t id, void *data)
 {
     if (base == WIFI_EVENT) {
-        if (id == WIFI_EVENT_STA_START) {
+        if (id == WIFI_EVENT_STA_STOP) {
+            xSemaphoreGive(s_sta_stopped);
+        } else if (id == WIFI_EVENT_STA_START) {
             if (phone_pref_get("wifi", 1)) {        /* turned off before a restart: stays off */
                 phone_net_enable();
             }
@@ -375,6 +432,21 @@ void worker(void *)
                 wifi_failed_logged = true;
             }
         } else {
+            if (s_enabled && !s_radio) {
+                if (radio_on()) {
+                    if (s_connect_on.exchange(false)) {
+                        char ssid[33];
+                        char pass[65];
+                        strlcpy(ssid, s_pend_ssid, sizeof(ssid));
+                        strlcpy(pass, s_pend_pass, sizeof(pass));
+                        phone_net_connect(ssid, pass);
+                    } else {
+                        phone_net_enable();
+                    }
+                }
+            } else if (!s_enabled && s_radio) {
+                radio_off();
+            }
             bool connected;
             {
                 Lock l;
@@ -435,7 +507,7 @@ void worker(void *)
                 esp_restart();
             }
         }
-        vTaskDelay(pdMS_TO_TICKS(POLL_MS));
+        ulTaskNotifyTake(pdTRUE, pdMS_TO_TICKS(POLL_MS));     /* woken early to turn the radio on or off */
     }
 }
 
@@ -447,6 +519,7 @@ extern "C" void phone_net_start(void)
         return;
     }
     s_mtx = xSemaphoreCreateMutex();
+    s_sta_stopped = xSemaphoreCreateBinary();
     s_enabled = phone_pref_get("wifi", 1) != 0;   /* the switch before a restart; the tile shows it at once */
     {
         Lock l;
@@ -456,7 +529,7 @@ extern "C" void phone_net_start(void)
     args.callback = retry_cb;
     args.name = "wifi_retry";
     esp_timer_create(&args, &s_retry);
-    xTaskCreate(worker, "stat", 3072, nullptr, 3, nullptr);
+    xTaskCreate(worker, "stat", 4096, nullptr, 3, &s_worker);
 }
 
 extern "C" void phone_net_get_status(phone_net_status_t *out)
@@ -516,7 +589,7 @@ extern "C" void phone_net_disconnect(void)
         s_st.wifi_connecting = false;   /* no DISCONNECTED event when it was only trying */
     }
     phone_cell_wifi_changed();          /* Wi-Fi off by the user: mobile data at once */
-    radio_off();
+    wake_worker();                      /* radio off */
 }
 
 extern "C" void phone_net_pause_auto(void)
@@ -547,7 +620,10 @@ extern "C" void phone_net_enable(void)
     if (!s_ready) {
         return;
     }
-    radio_on();
+    if (!s_radio) {
+        wake_worker();                  /* radio on first; it calls this again */
+        return;
+    }
     bool go;
     {
         Lock l;
@@ -662,7 +738,11 @@ extern "C" void phone_net_connect(const char *ssid, const char *pass)
     }
     s_enabled = true;                   /* the user picked a network: Wi-Fi is on (4G goes back to standby) */
     phone_pref_set("wifi", 1);
-    radio_on();
+    if (!s_radio) {
+        s_connect_on = true;            /* radio on first; the worker connects to s_pend_* */
+        wake_worker();
+        return;
+    }
     esp_timer_stop(s_retry);
     wifi_config_t cfg = {};
     {

@@ -16,6 +16,19 @@ menu "Phone example"
             nothing holds a power management lock: audio playing (I2S), an SD or SDIO transfer, a PC on the
             USB-Serial-JTAG port (USJ_NO_AUTO_LS_ON_CONNECTION), the USB drive, second screen or USB camera.
 
+    choice PHONE_WIFI_OFF_C5
+        prompt "Wi-Fi switched off: ESP32-C5 held in reset or Wi-Fi only stopped"
+        default PHONE_WIFI_OFF_C5_RESET
+        help
+            Measured on battery, screen off, 4G off: about 54 mA with the C5 running, 52 mA with Wi-Fi stopped on it,
+            24 mA with it held in reset. ESP-Hosted 2.12 has no command that puts the C5 to sleep while the P4 runs.
+
+        config PHONE_WIFI_OFF_C5_RESET
+            bool "Hold it in reset (ESP-Hosted torn down; switching on takes about 3 s more)"
+        config PHONE_WIFI_OFF_C5_STOP
+            bool "Stop Wi-Fi on it (esp_wifi_stop; the C5 keeps running)"
+    endchoice
+
     config PHONE_UPDATE_CRASH_TEST
         bool "Update crash test (test builds only)"
         default n

@@ -525,7 +525,7 @@ void on_scan_done(void *, esp_event_base_t, int32_t, void *)
 cJSON *scan_networks()
 {
     cJSON *list = cJSON_CreateArray();
-    if (!phone_net_is_enabled() || !phone_net_ready()) {
+    if (!phone_net_radio_on()) {
         return list;
     }
     if (!s_scan_sem) {
