@@ -1,5 +1,6 @@
 #include "phone_pm.h"
 #include "phone_power.h"
+#include "phone_crash.h"
 #include "esp_log.h"
 #include "esp_system.h"
 #include "esp_timer.h"
@@ -106,6 +107,7 @@ void do_restart(lv_timer_t *)
 void do_off(lv_timer_t *)
 {
     phone_update_before_restart();
+    phone_crash_mark("power off");
     bsp_power_off();
     ESP_LOGE(TAG, "Power off failed");
     close_menu();
@@ -321,6 +323,7 @@ void check_low_battery(const bsp_battery_info_t &b)
              * from here, so the PMIC does not cut the power at an empty battery (SD card writes) */
             ESP_LOGW(TAG, "Battery empty, countdown did not end: power off");
             phone_update_before_restart();
+            phone_crash_mark("power off");
             bsp_power_off();
             ESP_LOGE(TAG, "Power off failed");
         }
