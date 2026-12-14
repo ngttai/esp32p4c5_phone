@@ -1,9 +1,13 @@
 idf_component_register(
-    SRCS "main.cpp"
+    SRCS "main.cpp" "jpeg_full_range.c"
     INCLUDE_DIRS "."
-    REQUIRES phone_common_net phone_app_settings phone_app_level phone_app_camera phone_app_gallery phone_app_weather phone_app_files phone_app_music phone_app_video phone_app_second_screen phone_app_usb_camera phone_app_assistant phone_app_radio phone_app_recorder phone_app_led_rgb phone_boot_splash nvs_flash esp_app_format)
+    REQUIRES phone_common_net phone_app_settings phone_app_level phone_app_camera phone_app_gallery phone_app_weather phone_app_files phone_app_music phone_app_video phone_app_second_screen phone_app_usb_camera phone_app_assistant phone_app_radio phone_app_recorder phone_app_led_rgb phone_boot_splash nvs_flash esp_app_format esp_driver_dma esp_hal_dma soc)
 
 target_compile_options(${COMPONENT_LIB} PUBLIC -Wno-missing-field-initializers)
+
+# JPEG decoder colour in full range (JFIF), jpeg_full_range.c
+target_link_libraries(${COMPONENT_LIB} INTERFACE "-Wl,--wrap=dma2d_configure_color_space_conversion"
+                      "-Wl,-u,__wrap_dma2d_configure_color_space_conversion")
 
 # Function to get component library
 function(get_component_library component_name output_var)
