@@ -82,6 +82,7 @@ constexpr int BUTTON_D = 96;
 
 std::atomic<bool> s_recording;          // the recorder task runs
 std::atomic<bool> s_rec_stop;           // asks it to end
+std::atomic<bool> s_rec_paused;         // the recorder task keeps reading the mic but keeps nothing
 std::atomic<uint32_t> s_rec_bytes;      // PCM bytes written so far
 std::atomic<uint32_t> s_rec_byte_rate{32000};   // bytes per second of the recording running
 std::atomic<int> s_rec_error;           // 0, or why it ended early (REC_ERR_*)
@@ -93,6 +94,9 @@ std::atomic<bool> s_paused;
 std::atomic<uint32_t> s_play_pos;       // PCM bytes played
 std::atomic<uint32_t> s_play_total;
 std::atomic<bool> s_play_failed;
+std::atomic<bool> s_play_ended;         // the player ran to the end of the file (and not for any other reason)
+std::atomic<uint32_t> s_play_start;     // PCM byte the player starts from
+std::atomic<int64_t> s_play_seek{-1};   // PCM byte to jump to, set by the UI, taken by the player (-1: none)
 
 /* the wave: peaks of the last BARS chunks, 0..100, written by whichever task runs */
 std::atomic<uint8_t> s_peaks[BARS];
@@ -177,6 +181,18 @@ void clear_peaks()
         p = 0;
     }
     s_peak_count = 0;
+}
+
+/* A position in the PCM data: kept inside [0, total], rounded down to a whole frame (2 * channels bytes) */
+uint32_t align_pos(int64_t bytes, uint32_t total, int channels)
+{
+    if (bytes < 0) {
+        bytes = 0;
+    }
+    if (bytes > static_cast<int64_t>(total)) {
+        bytes = total;
+    }
+    return static_cast<uint32_t>(bytes) & ~static_cast<uint32_t>(2 * channels - 1);
 }
 
 void wav_header(uint8_t *h, uint32_t data_bytes, int rate, int channels)
@@ -284,6 +300,7 @@ void rec_task(void *)
         phone_led_request(HOLD_NAME, PHONE_LED_ALERT, &blink);
     }
     uint32_t last_header = xTaskGetTickCount();
+    bool was_paused = false;
     int64_t free_left = card_free();
     while (error == REC_OK && !s_rec_stop) {
         /* the buffer is written once the next chunk would not fit; the header follows every few seconds */
@@ -308,24 +325,34 @@ void rec_task(void *)
             error = REC_ERR_MIC;
             break;
         }
-        /* mono: the mean of the two microphones; stereo: MIC1 left, MIC2 right */
-        auto *out = reinterpret_cast<int16_t *>(buf + fill);
-        int peak = 0;
-        for (int i = 0; i < chunk; i++) {
-            const int16_t *fr = frames + i * BSP_MIC_FRAME_SLOTS;
-            const int m1 = fr[BSP_MIC_SLOT_MIC1], m2 = fr[BSP_MIC_SLOT_MIC2];
-            if (channels == 2) {
-                out[i * 2] = static_cast<int16_t>(m1);
-                out[i * 2 + 1] = static_cast<int16_t>(m2);
-            } else {
-                out[i] = static_cast<int16_t>((m1 + m2) / 2);
-            }
-            peak = std::max(peak, std::abs((m1 + m2) / 2));
+        /* paused: the mic is still read (its DMA keeps running) but nothing is kept; the LED turns solid red */
+        const bool paused = s_rec_paused;
+        if (paused != was_paused) {
+            was_paused = paused;
+            const phone_led_pattern_t solid = {PHONE_LED_SOLID, 0xFF0000, 0, 0};
+            const phone_led_pattern_t blink = {PHONE_LED_BLINK, 0xFF0000, 2000, 120};
+            phone_led_request(HOLD_NAME, PHONE_LED_ALERT, paused ? &solid : &blink);
         }
-        put_level(peak);
-        fill += chunk_bytes;
-        bytes += chunk_bytes;
-        s_rec_bytes = bytes;
+        if (!paused) {
+            /* mono: the mean of the two microphones; stereo: MIC1 left, MIC2 right */
+            auto *out = reinterpret_cast<int16_t *>(buf + fill);
+            int peak = 0;
+            for (int i = 0; i < chunk; i++) {
+                const int16_t *fr = frames + i * BSP_MIC_FRAME_SLOTS;
+                const int m1 = fr[BSP_MIC_SLOT_MIC1], m2 = fr[BSP_MIC_SLOT_MIC2];
+                if (channels == 2) {
+                    out[i * 2] = static_cast<int16_t>(m1);
+                    out[i * 2 + 1] = static_cast<int16_t>(m2);
+                } else {
+                    out[i] = static_cast<int16_t>((m1 + m2) / 2);
+                }
+                peak = std::max(peak, std::abs((m1 + m2) / 2));
+            }
+            put_level(peak);
+            fill += chunk_bytes;
+            bytes += chunk_bytes;
+            s_rec_bytes = bytes;
+        }
         if (free_left >= 0 && free_left - static_cast<int64_t>(fill) < MIN_FREE) {
             error = REC_ERR_FULL;
             break;
@@ -370,17 +397,28 @@ void play_task(void *)
     const bool open = spk && esp_codec_dev_open(spk, &fs) == ESP_CODEC_DEV_OK;
     auto *pcm = static_cast<int16_t *>(heap_caps_malloc(MAX_CHUNK * 2 * sizeof(int16_t), MALLOC_CAP_SPIRAM));
     bool failed = !open || !pcm;
+    bool ended = false;
     if (open && pcm) {
         esp_codec_dev_set_out_vol(spk, phone_audio_get_volume());
-        fseek(f, 44, SEEK_SET);
+        const uint32_t start = align_pos(s_play_start, s_play_total, channels);
+        fseek(f, 44 + static_cast<long>(start), SEEK_SET);
+        s_play_pos = start;
         int volume = phone_audio_get_volume();
         while (!s_play_stop) {
+            /* a jump asked by the UI, also while paused */
+            const int64_t seek = s_play_seek.exchange(-1);
+            if (seek >= 0) {
+                const uint32_t pos = align_pos(seek, s_play_total, channels);
+                fseek(f, 44 + static_cast<long>(pos), SEEK_SET);
+                s_play_pos = pos;
+            }
             if (s_paused) {
                 vTaskDelay(pdMS_TO_TICKS(50));
                 continue;
             }
             const size_t got = fread(pcm, 2 * channels, chunk, f);
             if (got == 0) {
+                ended = true;
                 break;
             }
             if (channels == 2) {
@@ -411,6 +449,7 @@ void play_task(void *)
     }
     heap_caps_free(pcm);
     s_play_failed = failed;
+    s_play_ended = ended && !failed;
     s_playing = false;
     vTaskDelete(nullptr);
 }
@@ -488,24 +527,33 @@ void disarm_delete()
     s_del_armed = -1;
 }
 
+/* Starts the player on the file named in s_play_path (and its rate, channels and total set before), from byte `start` */
+void start_play_task(uint32_t start)
+{
+    s_play_stop = false;
+    s_paused = false;
+    s_play_failed = false;
+    s_play_ended = false;
+    s_play_seek = -1;
+    s_play_start = start;
+    s_play_pos = start;
+    clear_peaks();
+    s_playing = true;
+    if (xTaskCreatePinnedToCore(play_task, "rec_play", 4096, nullptr, 5, nullptr, 1) != pdPASS) {
+        s_playing = false;
+    }
+}
+
 void start_playing(int i)
 {
     stop_playback();
     const int old = s_play_index;
     strlcpy(s_play_path, path_of(s_entries[i].name).c_str(), sizeof(s_play_path));
     s_play_index = i;
-    s_play_stop = false;
-    s_paused = false;
-    s_play_failed = false;
-    s_play_pos = 0;
     s_play_total = s_entries[i].bytes;
     s_play_rate = s_entries[i].rate;
     s_play_ch = s_entries[i].channels;
-    clear_peaks();
-    s_playing = true;
-    if (xTaskCreatePinnedToCore(play_task, "rec_play", 4096, nullptr, 5, nullptr, 1) != pdPASS) {
-        s_playing = false;
-    }
+    start_play_task(0);
     if (old >= 0) {
         update_row(old);
     }
@@ -731,6 +779,7 @@ void on_record(lv_event_t *)
     }
     new_path();
     s_rec_stop = false;
+    s_rec_paused = false;
     s_rec_bytes = 0;
     s_rec_error = REC_OK;
     clear_peaks();
