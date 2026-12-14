@@ -155,6 +155,17 @@ lv_obj_t *s_strip_label;
 lv_obj_t *s_gear;
 lv_obj_t *s_list;
 lv_obj_t *s_empty;
+lv_obj_t *s_rec_format;                 // "48 kHz · Stereo" of the recording running
+lv_obj_t *s_rec_paused_label;           // "Paused" (empty while recording)
+lv_obj_t *s_rec_pause_icon;             // ⏸ while recording
+lv_obj_t *s_rec_resume_dot;             // the red dot of "resume" while paused
+lv_obj_t *s_rec_pause_cap;              // caption under the pause button
+char s_rec_format_text[40];             // taken when the recording starts: settings changes do not move it
+int s_shown_sec = -1;                   // second and paused state the labels show now
+int s_shown_paused = -1;
+int s_list_full_h;                      // height of the list while the red strip is hidden
+constexpr int STRIP_H = 52;
+constexpr int SCREEN_ROW_GAP = 12;
 std::vector<Entry> s_entries;
 std::vector<lv_obj_t *> s_subs;         // second line of each row
 int s_play_index = -1;                  // row playing (or paused)
@@ -711,6 +722,8 @@ void show_strip_text()
 /* What the list shows around the rows depends on a recording running: the red strip, or the record button */
 void show_list_chrome()
 {
+    /* the strip (and the gap after it) takes room from the list */
+    lv_obj_set_height(s_list, s_recording ? s_list_full_h - STRIP_H - SCREEN_ROW_GAP : s_list_full_h);
     if (s_recording) {
         lv_obj_remove_flag(s_rec_strip, LV_OBJ_FLAG_HIDDEN);
         lv_obj_add_flag(s_button, LV_OBJ_FLAG_HIDDEN);
@@ -721,6 +734,28 @@ void show_list_chrome()
         lv_obj_remove_flag(s_button, LV_OBJ_FLAG_HIDDEN);
         lv_obj_remove_state(s_gear, LV_STATE_DISABLED);
     }
+}
+
+/* The Rec screen: the time, the pause button (⏸, or the red dot "Resume") and the "Paused" line */
+void show_rec_controls()
+{
+    if (!s_scr_rec) {
+        return;
+    }
+    const bool paused = s_rec_paused;
+    lv_label_set_text(s_rec_format, s_rec_format_text);
+    lv_label_set_text(s_rec_paused_label, paused ? T("Đã tạm dừng", "Paused") : "");
+    lv_label_set_text(s_rec_pause_cap, paused ? T("Ghi tiếp", "Resume") : T("Tạm dừng", "Pause"));
+    if (paused) {
+        lv_obj_add_flag(s_rec_pause_icon, LV_OBJ_FLAG_HIDDEN);
+        lv_obj_remove_flag(s_rec_resume_dot, LV_OBJ_FLAG_HIDDEN);
+    } else {
+        lv_obj_remove_flag(s_rec_pause_icon, LV_OBJ_FLAG_HIDDEN);
+        lv_obj_add_flag(s_rec_resume_dot, LV_OBJ_FLAG_HIDDEN);
+    }
+    lv_label_set_text(s_time, mmss(s_rec_bytes / s_rec_byte_rate).c_str());
+    s_shown_sec = static_cast<int>(s_rec_bytes / s_rec_byte_rate);
+    s_shown_paused = paused;
 }
 
 /* Shows one screen and hides the two others; the wave goes into the Rec or the Play screen */
@@ -743,7 +778,8 @@ void show_screen(Screen s)
         break;
     case Screen::Rec:
         lv_obj_set_parent(s_wave, s_scr_rec);
-        lv_obj_move_to_index(s_wave, 2);        /* under the title and the time */
+        lv_obj_move_to_index(s_wave, 2);        /* under the back button and the time */
+        show_rec_controls();
         break;
     case Screen::Play:
         lv_obj_set_parent(s_wave, s_scr_play);
@@ -771,6 +807,8 @@ void on_record(lv_event_t *)
     s_rec_paused = false;
     s_rec_bytes = 0;
     s_rec_error = REC_OK;
+    snprintf(s_rec_format_text, sizeof(s_rec_format_text), "%g kHz · %s", pref_rate() / 1000.0,
+             pref_channels() == 2 ? "Stereo" : "Mono");
     clear_peaks();
     s_recording = true;
     if (xTaskCreatePinnedToCore(rec_task, "rec_mic", 4096, nullptr, 6, nullptr, 1) != pdPASS) {
@@ -817,14 +855,24 @@ void on_timer(lv_timer_t *)
         lv_obj_invalidate(s_wave);
     }
     if (s_recording) {
-        lv_label_set_text(s_time, mmss(s_rec_bytes / s_rec_byte_rate).c_str());
-        if (s_screen == Screen::List) {
-            show_strip_text();
+        /* the labels change only when the shown second, or the paused state, does */
+        const int sec = static_cast<int>(s_rec_bytes / s_rec_byte_rate);
+        const int paused = s_rec_paused ? 1 : 0;
+        if (sec != s_shown_sec || paused != s_shown_paused) {
+            if (s_screen == Screen::Rec) {
+                show_rec_controls();
+            } else if (s_screen == Screen::List) {
+                show_strip_text();
+                s_shown_sec = sec;
+                s_shown_paused = paused;
+            }
         }
         s_was_recording = true;
     } else if (s_was_recording) {
         /* the recording just ended: back to the list, the new file first, and why it ended early */
         s_was_recording = false;
+        s_shown_sec = -1;
+        s_shown_paused = -1;
         lv_label_set_text(s_time, "0:00");
         clear_peaks();
         lv_obj_invalidate(s_wave);
@@ -1038,6 +1086,7 @@ void forget_ui()
     s_time = s_state = s_wave = s_button = nullptr;
     s_rec_strip = s_strip_label = s_gear = nullptr;
     s_list = s_empty = s_sheet = nullptr;
+    s_rec_format = s_rec_paused_label = s_rec_pause_icon = s_rec_resume_dot = s_rec_pause_cap = nullptr;
     s_subs.clear();
 }
 
@@ -1061,7 +1110,7 @@ void build_list(lv_obj_t *root)
 
     s_rec_strip = lv_button_create(s_scr_list);
     lv_obj_remove_style_all(s_rec_strip);
-    lv_obj_set_size(s_rec_strip, LV_PCT(100), 52);
+    lv_obj_set_size(s_rec_strip, LV_PCT(100), STRIP_H);
     lv_obj_set_style_radius(s_rec_strip, 14, 0);
     lv_obj_set_style_bg_opa(s_rec_strip, LV_OPA_COVER, 0);
     lv_obj_set_style_bg_color(s_rec_strip, lv_color_hex(COLOR_REC), 0);
@@ -1133,15 +1182,57 @@ void build_list(lv_obj_t *root)
     lv_obj_get_coords(s_list, &lc);
     const int list_h = sc.y2 - lv_obj_get_style_pad_bottom(s_scr_list, LV_PART_MAIN) - lc.y1;
     lv_obj_set_flex_grow(s_list, 0);
-    lv_obj_set_height(s_list, std::max(list_h, 100));
+    s_list_full_h = std::max(list_h, 100 + STRIP_H + SCREEN_ROW_GAP);   /* the strip is hidden here */
+    lv_obj_set_height(s_list, s_list_full_h);
     lv_obj_add_flag(s_list, LV_OBJ_FLAG_SCROLLABLE);
 }
 
-/* ② the recording running (Task 3 fills it): title, time, wave, stop */
+/* A round 96 px button with a caption under it, in the row of the Rec screen */
+lv_obj_t *make_round_button(lv_obj_t *row, uint32_t color, lv_event_cb_t cb, lv_obj_t **caption)
+{
+    lv_obj_t *col = plain(row);
+    lv_obj_set_size(col, 140, LV_SIZE_CONTENT);
+    lv_obj_set_flex_flow(col, LV_FLEX_FLOW_COLUMN);
+    lv_obj_set_flex_align(col, LV_FLEX_ALIGN_START, LV_FLEX_ALIGN_CENTER, LV_FLEX_ALIGN_CENTER);
+    lv_obj_set_style_pad_row(col, 8, 0);
+
+    lv_obj_t *btn = lv_button_create(col);
+    lv_obj_remove_style_all(btn);
+    lv_obj_set_size(btn, BUTTON_D, BUTTON_D);
+    lv_obj_set_style_radius(btn, LV_RADIUS_CIRCLE, 0);
+    lv_obj_set_style_bg_opa(btn, LV_OPA_COVER, 0);
+    lv_obj_set_style_bg_color(btn, lv_color_hex(color), 0);
+    lv_obj_set_style_opa(btn, LV_OPA_80, LV_STATE_PRESSED);
+    lv_obj_add_event_cb(btn, cb, LV_EVENT_CLICKED, nullptr);
+
+    *caption = lv_label_create(col);
+    lv_obj_set_style_text_font(*caption, phone_font_by_size(16), 0);
+    lv_obj_set_style_text_color(*caption, lv_color_hex(COLOR_SUB), 0);
+    return btn;
+}
+
+/* ② the recording running: back, time, wave, format, "Paused", then pause/resume and stop */
 void build_rec(lv_obj_t *root)
 {
     s_scr_rec = make_screen(root);
-    make_title(s_scr_rec, T("Đang ghi", "Recording"));
+    lv_obj_set_flex_align(s_scr_rec, LV_FLEX_ALIGN_CENTER, LV_FLEX_ALIGN_CENTER, LV_FLEX_ALIGN_CENTER);
+
+    /* back to the list; the recording goes on (what PhoneRecorder::back() does here) */
+    lv_obj_t *back = lv_button_create(s_scr_rec);
+    lv_obj_remove_style_all(back);
+    lv_obj_add_flag(back, LV_OBJ_FLAG_FLOATING);
+    lv_obj_set_size(back, 56, 56);
+    lv_obj_align(back, LV_ALIGN_TOP_LEFT, 0, 0);
+    lv_obj_set_style_radius(back, LV_RADIUS_CIRCLE, 0);
+    lv_obj_set_style_bg_color(back, lv_color_hex(COLOR_CARD), LV_STATE_PRESSED);
+    lv_obj_set_style_bg_opa(back, LV_OPA_COVER, LV_STATE_PRESSED);
+    lv_obj_add_event_cb(back, [](lv_event_t *) {
+        show_screen(Screen::List);
+    }, LV_EVENT_CLICKED, nullptr);
+    lv_obj_t *bl = lv_label_create(back);
+    lv_label_set_text(bl, LV_SYMBOL_LEFT);
+    lv_obj_set_style_text_font(bl, &lv_font_montserrat_24, 0);
+    lv_obj_center(bl);
 
     s_time = lv_label_create(s_scr_rec);
     lv_obj_set_style_text_font(s_time, &lv_font_montserrat_44, 0);
@@ -1151,16 +1242,45 @@ void build_rec(lv_obj_t *root)
     lv_obj_set_size(s_wave, LV_PCT(100), WAVE_H);
     lv_obj_add_event_cb(s_wave, on_wave_draw, LV_EVENT_DRAW_MAIN, nullptr);
 
-    lv_obj_t *stop = lv_button_create(s_scr_rec);
-    lv_obj_remove_style_all(stop);
-    lv_obj_set_size(stop, BUTTON_D, BUTTON_D);
-    lv_obj_set_style_radius(stop, LV_RADIUS_CIRCLE, 0);
-    lv_obj_set_style_bg_opa(stop, LV_OPA_COVER, 0);
-    lv_obj_set_style_bg_color(stop, lv_color_hex(COLOR_REC), 0);
-    lv_obj_set_style_opa(stop, LV_OPA_80, LV_STATE_PRESSED);
-    lv_obj_add_event_cb(stop, [](lv_event_t *) {
-        stop_recording();       /* the timer sees the end and shows the list */
-    }, LV_EVENT_CLICKED, nullptr);
+    s_rec_format = lv_label_create(s_scr_rec);
+    lv_obj_set_style_text_font(s_rec_format, phone_font_by_size(16), 0);
+    lv_label_set_text(s_rec_format, "");
+
+    s_rec_paused_label = lv_label_create(s_scr_rec);
+    lv_obj_set_style_text_font(s_rec_paused_label, phone_font_by_size(16), 0);
+    lv_obj_set_style_text_color(s_rec_paused_label, lv_color_hex(COLOR_SUB), 0);
+    lv_label_set_text(s_rec_paused_label, "");
+
+    lv_obj_t *row = plain(s_scr_rec);
+    lv_obj_set_size(row, LV_PCT(100), LV_SIZE_CONTENT);
+    lv_obj_set_flex_flow(row, LV_FLEX_FLOW_ROW);
+    lv_obj_set_flex_align(row, LV_FLEX_ALIGN_CENTER, LV_FLEX_ALIGN_START, LV_FLEX_ALIGN_START);
+    lv_obj_set_style_pad_column(row, 32, 0);
+
+    /* pause / resume: the pause bars, or the red dot of recording */
+    lv_obj_t *pause = make_round_button(row, COLOR_CARD, [](lv_event_t *) {
+        s_rec_paused = !s_rec_paused;
+        show_rec_controls();
+    }, &s_rec_pause_cap);
+    s_rec_pause_icon = lv_label_create(pause);
+    lv_label_set_text(s_rec_pause_icon, LV_SYMBOL_PAUSE);
+    lv_obj_set_style_text_font(s_rec_pause_icon, &lv_font_montserrat_44, 0);
+    lv_obj_center(s_rec_pause_icon);
+    s_rec_resume_dot = plain(pause);
+    lv_obj_set_size(s_rec_resume_dot, 40, 40);
+    lv_obj_set_style_radius(s_rec_resume_dot, LV_RADIUS_CIRCLE, 0);
+    lv_obj_set_style_bg_opa(s_rec_resume_dot, LV_OPA_COVER, 0);
+    lv_obj_set_style_bg_color(s_rec_resume_dot, lv_color_hex(COLOR_REC), 0);
+    lv_obj_remove_flag(s_rec_resume_dot, LV_OBJ_FLAG_CLICKABLE);
+    lv_obj_center(s_rec_resume_dot);
+    lv_obj_add_flag(s_rec_resume_dot, LV_OBJ_FLAG_HIDDEN);
+
+    /* stop: the timer sees the end and shows the list */
+    lv_obj_t *stop_cap;
+    lv_obj_t *stop = make_round_button(row, COLOR_REC, [](lv_event_t *) {
+        stop_recording();
+    }, &stop_cap);
+    lv_label_set_text(stop_cap, T("Dừng", "Stop"));
     lv_obj_t *mark = plain(stop);
     lv_obj_set_size(mark, 34, 34);
     lv_obj_set_style_radius(mark, 6, 0);
