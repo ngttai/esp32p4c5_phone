@@ -97,6 +97,7 @@ std::atomic<bool> s_play_failed;
 std::atomic<bool> s_play_ended;         // the player ran to the end of the file (and not for any other reason)
 std::atomic<uint32_t> s_play_start;     // PCM byte the player starts from
 std::atomic<int64_t> s_play_seek{-1};   // PCM byte to jump to, set by the UI, taken by the player (-1: none)
+std::atomic<bool> s_play_yielded;       // the player stopped because another app took the speaker
 
 /* the wave: peaks of the last BARS chunks, 0..100, written by whichever task runs */
 std::atomic<uint8_t> s_peaks[BARS];
@@ -169,6 +170,22 @@ constexpr int SCREEN_ROW_GAP = 12;
 std::vector<Entry> s_entries;
 std::vector<lv_obj_t *> s_subs;         // second line of each row
 int s_play_index = -1;                  // row playing (or paused)
+/* the Play screen */
+lv_obj_t *s_play_title;
+lv_obj_t *s_play_info;                  // "1:23 · 2.6 MB · 48 kHz · Stereo"
+lv_obj_t *s_play_slider;                // 0..1000: thousandths of s_play_total
+lv_obj_t *s_play_time;                  // position, left under the slider
+lv_obj_t *s_play_len;                   // length, right under the slider
+lv_obj_t *s_play_icon;                  // ▶ or ⏸ in the middle button
+lv_obj_t *s_play_msg;                   // "The speaker is in use"
+lv_obj_t *s_play_del;
+lv_obj_t *s_play_del_label;
+lv_timer_t *s_play_del_timer;           // disarms the delete button
+bool s_play_del_armed;
+uint32_t s_play_pending;                // where ▶ starts the player when it does not run (0 after the end)
+bool s_dragging;                        // a finger on the slider: the timer leaves the knob alone
+int s_shown_play_sec = -1;
+int s_shown_play_running = -1;
 bool s_was_recording;
 bool s_was_playing;
 
@@ -406,7 +423,8 @@ void play_task(void *)
     const int chunk = rate / CHUNKS_PER_SEC;
     FILE *f = fopen(s_play_path, "rb");
     auto spk = f ? static_cast<esp_codec_dev_handle_t>(phone_audio_speaker_take_yielding([]() {
-        s_play_stop = true;     /* music, the radio or a video takes the speaker */
+        s_play_yielded = true;  /* music, the radio or a video takes the speaker */
+        s_play_stop = true;
     })) : nullptr;
     esp_codec_dev_sample_info_t fs = {};
     fs.sample_rate = rate;
@@ -539,9 +557,10 @@ void show_list_chrome();
 void show_screen(Screen s);
 
 /* Starts the player on the file named in s_play_path (and its rate, channels and total set before), from byte `start` */
-void start_play_task(uint32_t start)
+bool start_play_task(uint32_t start)
 {
     s_play_stop = false;
+    s_play_yielded = false;
     s_paused = false;
     s_play_failed = false;
     s_play_ended = false;
@@ -552,21 +571,15 @@ void start_play_task(uint32_t start)
     s_playing = true;
     if (xTaskCreatePinnedToCore(play_task, "rec_play", 4096, nullptr, 5, nullptr, 1) != pdPASS) {
         s_playing = false;
+        return false;
     }
+    return true;
 }
 
-/* The Play screen of row i, playing from the start */
-void open_player(int i)
-{
-    stop_playback();
-    strlcpy(s_play_path, path_of(s_entries[i].name).c_str(), sizeof(s_play_path));
-    s_play_index = i;
-    s_play_total = s_entries[i].bytes;
-    s_play_rate = s_entries[i].rate;
-    s_play_ch = s_entries[i].channels;
-    show_screen(Screen::Play);
-    start_play_task(0);
-}
+void open_player(int i);
+void fill_player();
+void show_play_view();
+void disarm_play_delete();
 
 void on_row(lv_event_t *e)
 {
@@ -783,8 +796,11 @@ void show_screen(Screen s)
         break;
     case Screen::Play:
         lv_obj_set_parent(s_wave, s_scr_play);
-        lv_obj_move_to_index(s_wave, 1);        /* under the title */
+        lv_obj_move_to_index(s_wave, 2);        /* under the title row and the format line */
         break;
+    }
+    if (s != Screen::Play) {
+        disarm_play_delete();
     }
 }
 
@@ -896,12 +912,21 @@ void on_timer(lv_timer_t *)
     if (s_playing) {
         s_was_playing = true;
     } else if (s_was_playing) {
+        /* the player ended: from the start after the end of the file, else from where it stopped */
         s_was_playing = false;
         clear_peaks();
         lv_obj_invalidate(s_wave);
-        if (s_play_failed) {
-            lv_label_set_text(s_state, T("Loa đang được dùng", "The speaker is in use"));
+        if (s_play_ended) {
+            s_play_pending = 0;
+        } else {
+            s_play_pending = align_pos(s_play_pos, s_play_total, s_play_ch);
+            if (s_play_failed || s_play_yielded) {
+                lv_label_set_text(s_play_msg, T("Loa đang được dùng", "The speaker is in use"));
+            }
         }
+    }
+    if (s_screen == Screen::Play) {
+        show_play_view();
     }
 }
 
@@ -1087,6 +1112,14 @@ void forget_ui()
     s_rec_strip = s_strip_label = s_gear = nullptr;
     s_list = s_empty = s_sheet = nullptr;
     s_rec_format = s_rec_paused_label = s_rec_pause_icon = s_rec_resume_dot = s_rec_pause_cap = nullptr;
+    if (s_play_del_timer) {
+        lv_timer_delete(s_play_del_timer);
+        s_play_del_timer = nullptr;
+    }
+    s_play_title = s_play_info = s_play_slider = s_play_time = s_play_len = s_play_icon = s_play_msg = nullptr;
+    s_play_del = s_play_del_label = nullptr;
+    s_play_del_armed = false;
+    s_dragging = false;
     s_subs.clear();
 }
 
@@ -1290,11 +1323,313 @@ void build_rec(lv_obj_t *root)
     lv_obj_center(mark);
 }
 
-/* ③ the player (Task 4 fills it) */
+/* ---------- ③ the player ---------- */
+
+uint32_t play_byte_rate()
+{
+    return std::max<uint32_t>(1, static_cast<uint32_t>(s_play_rate) * s_play_ch * 2);
+}
+
+/* Where the player is, or where ▶ will start it: a jump asked and not taken yet counts */
+uint32_t play_cur()
+{
+    if (s_playing) {
+        const int64_t seek = s_play_seek;
+        return seek >= 0 ? static_cast<uint32_t>(seek) : s_play_pos.load();
+    }
+    return s_play_pending;
+}
+
+void set_play_time(uint32_t pos)
+{
+    const int sec = static_cast<int>(pos / play_byte_rate());
+    if (sec != s_shown_play_sec) {
+        s_shown_play_sec = sec;
+        lv_label_set_text(s_play_time, mmss(sec).c_str());
+    }
+}
+
+/* The slider, the position and ▶/⏸, changed only when they differ (also called by the timer) */
+void show_play_view()
+{
+    if (!s_scr_play) {
+        return;
+    }
+    if (!s_dragging) {
+        const uint32_t total = s_play_total;
+        const uint32_t pos = std::min(play_cur(), total);
+        const int v = total ? static_cast<int>(static_cast<uint64_t>(pos) * 1000 / total) : 0;
+        if (lv_slider_get_value(s_play_slider) != v) {
+            lv_slider_set_value(s_play_slider, v, LV_ANIM_OFF);
+        }
+        set_play_time(pos);
+    }
+    const int running = s_playing && !s_paused ? 1 : 0;
+    if (running != s_shown_play_running) {
+        s_shown_play_running = running;
+        lv_label_set_text(s_play_icon, running ? LV_SYMBOL_PAUSE : LV_SYMBOL_PLAY);
+    }
+}
+
+/* A jump: the player takes it, or ▶ starts from there when it does not run */
+void play_seek(int64_t bytes)
+{
+    const uint32_t pos = align_pos(bytes, s_play_total, s_play_ch);
+    if (s_playing) {
+        s_play_seek = pos;
+    } else {
+        s_play_pending = pos;
+    }
+    show_play_view();
+}
+
+void play_from(uint32_t pos)
+{
+    lv_label_set_text(s_play_msg, "");
+    s_was_playing = true;       /* the timer sees the end even of a player that fails at once */
+    if (!start_play_task(pos)) {
+        s_was_playing = false;
+        s_play_pending = pos;
+        lv_label_set_text(s_play_msg, T("Không phát được", "Could not play"));
+    }
+    show_play_view();
+}
+
+void disarm_play_delete()
+{
+    if (s_play_del_timer) {
+        lv_timer_delete(s_play_del_timer);
+        s_play_del_timer = nullptr;
+    }
+    s_play_del_armed = false;
+    if (s_play_del) {
+        lv_obj_set_style_bg_color(s_play_del, lv_color_hex(COLOR_CARD), 0);
+        lv_label_set_text(s_play_del_label, (std::string(LV_SYMBOL_TRASH "  ") + T("Xóa", "Delete")).c_str());
+    }
+}
+
+/* Delete: the first tap arms the button for 3 s, the second deletes the file and goes back to the list */
+void on_play_delete(lv_event_t *)
+{
+    if (!s_play_del_armed) {
+        s_play_del_armed = true;
+        lv_obj_set_style_bg_color(s_play_del, lv_color_hex(COLOR_DANGER), 0);
+        lv_label_set_text(s_play_del_label, T("Chạm lần nữa để xóa", "Tap again to delete"));
+        s_play_del_timer = lv_timer_create([](lv_timer_t *) {
+            s_play_del_timer = nullptr;     /* a one-shot timer: LVGL deletes it */
+            disarm_play_delete();
+        }, 3000, nullptr);
+        lv_timer_set_repeat_count(s_play_del_timer, 1);
+        return;
+    }
+    disarm_play_delete();
+    stop_playback();            /* the player closes the file first */
+    if (unlink(s_play_path) == 0) {
+        ESP_LOGI(TAG, "deleted %s", s_play_path);
+    } else {
+        ESP_LOGW(TAG, "could not delete %s", s_play_path);
+    }
+    s_play_index = -1;
+    show_screen(Screen::List);
+}
+
+/* Back from the player: it stops */
+void leave_player()
+{
+    stop_playback();
+    s_play_index = -1;
+    show_screen(Screen::List);
+}
+
+/* The Play screen from the file in s_play_path and the format the player is given */
+void fill_player()
+{
+    if (!s_scr_play) {
+        return;
+    }
+    const char *slash = strrchr(s_play_path, '/');
+    lv_label_set_text(s_play_title, title_of(slash ? slash + 1 : s_play_path).c_str());
+    const uint32_t len = s_play_total / play_byte_rate();
+    char rate[40];
+    snprintf(rate, sizeof(rate), "%g kHz", s_play_rate / 1000.0);
+    const std::string info = mmss(len) + " · " + size_text(s_play_total) + " · " + rate + " · " +
+                             (s_play_ch == 2 ? "Stereo" : "Mono");
+    lv_label_set_text(s_play_info, info.c_str());
+    lv_label_set_text(s_play_len, mmss(len).c_str());
+    lv_label_set_text(s_play_msg, "");
+    s_dragging = false;
+    s_shown_play_sec = -1;
+    s_shown_play_running = -1;
+    disarm_play_delete();
+    show_play_view();
+}
+
+/* The Play screen of row i, playing from the start */
+void open_player(int i)
+{
+    stop_playback();
+    strlcpy(s_play_path, path_of(s_entries[i].name).c_str(), sizeof(s_play_path));
+    s_play_index = i;
+    s_play_total = s_entries[i].bytes;
+    s_play_rate = s_entries[i].rate;
+    s_play_ch = s_entries[i].channels;
+    s_play_pending = 0;
+    fill_player();
+    show_screen(Screen::Play);
+    play_from(0);
+}
+
+void on_play_slider(lv_event_t *e)
+{
+    const lv_event_code_t code = lv_event_get_code(e);
+    const uint32_t total = s_play_total;
+    const int64_t bytes = static_cast<int64_t>(lv_slider_get_value(s_play_slider)) * total / 1000;
+    if (code == LV_EVENT_PRESSED) {
+        s_dragging = true;
+    } else if (code == LV_EVENT_VALUE_CHANGED) {
+        if (s_dragging) {
+            set_play_time(align_pos(bytes, total, s_play_ch));      /* the time follows the finger */
+        }
+    } else if ((code == LV_EVENT_RELEASED || code == LV_EVENT_PRESS_LOST) && s_dragging) {
+        s_dragging = false;
+        play_seek(bytes);
+    }
+}
+
+void on_play_skip(lv_event_t *e)
+{
+    const int dir = static_cast<int>(reinterpret_cast<intptr_t>(lv_event_get_user_data(e)));
+    play_seek(static_cast<int64_t>(play_cur()) + dir * 10 * static_cast<int64_t>(play_byte_rate()));
+}
+
+/* A plain round button of diameter d */
+lv_obj_t *circle_button(lv_obj_t *parent, int d, uint32_t color, lv_event_cb_t cb, void *user)
+{
+    lv_obj_t *btn = lv_button_create(parent);
+    lv_obj_remove_style_all(btn);
+    lv_obj_set_size(btn, d, d);
+    lv_obj_set_style_radius(btn, LV_RADIUS_CIRCLE, 0);
+    lv_obj_set_style_bg_opa(btn, LV_OPA_COVER, 0);
+    lv_obj_set_style_bg_color(btn, lv_color_hex(color), 0);
+    lv_obj_set_style_opa(btn, LV_OPA_80, LV_STATE_PRESSED);
+    lv_obj_add_event_cb(btn, cb, LV_EVENT_CLICKED, user);
+    return btn;
+}
+
+/* ③ the player: back and title, format, wave, slider, times, -10 / ▶⏸ / +10, message, delete */
 void build_play(lv_obj_t *root)
 {
     s_scr_play = make_screen(root);
-    make_title(s_scr_play, T("Phát", "Playing"));
+
+    lv_obj_t *header = plain(s_scr_play);
+    lv_obj_set_size(header, LV_PCT(100), LV_SIZE_CONTENT);
+    lv_obj_set_flex_flow(header, LV_FLEX_FLOW_ROW);
+    lv_obj_set_flex_align(header, LV_FLEX_ALIGN_START, LV_FLEX_ALIGN_CENTER, LV_FLEX_ALIGN_CENTER);
+    lv_obj_set_style_pad_column(header, 8, 0);
+    lv_obj_t *back = lv_button_create(header);
+    lv_obj_remove_style_all(back);
+    lv_obj_set_size(back, 56, 56);
+    lv_obj_set_style_radius(back, LV_RADIUS_CIRCLE, 0);
+    lv_obj_set_style_bg_color(back, lv_color_hex(COLOR_CARD), LV_STATE_PRESSED);
+    lv_obj_set_style_bg_opa(back, LV_OPA_COVER, LV_STATE_PRESSED);
+    lv_obj_add_event_cb(back, [](lv_event_t *) {
+        leave_player();
+    }, LV_EVENT_CLICKED, nullptr);
+    lv_obj_t *bl = lv_label_create(back);
+    lv_label_set_text(bl, LV_SYMBOL_LEFT);
+    lv_obj_set_style_text_font(bl, &lv_font_montserrat_24, 0);
+    lv_obj_center(bl);
+    s_play_title = lv_label_create(header);
+    lv_obj_set_style_text_font(s_play_title, phone_font_by_size(20), 0);
+    lv_obj_set_flex_grow(s_play_title, 1);
+    lv_label_set_long_mode(s_play_title, LV_LABEL_LONG_MODE_DOTS);
+    lv_label_set_text(s_play_title, "");
+
+    s_play_info = lv_label_create(s_scr_play);
+    lv_obj_set_style_text_font(s_play_info, phone_font_by_size(16), 0);
+    lv_obj_set_style_text_color(s_play_info, lv_color_hex(COLOR_SUB), 0);
+    lv_label_set_text(s_play_info, "");
+    /* s_wave goes here (index 2) in show_screen(Play) */
+
+    s_play_slider = lv_slider_create(s_scr_play);
+    lv_obj_set_size(s_play_slider, LV_PCT(100), 8);
+    lv_slider_set_range(s_play_slider, 0, 1000);
+    lv_obj_set_ext_click_area(s_play_slider, 20);
+    lv_obj_set_style_margin_ver(s_play_slider, 10, 0);
+    lv_obj_set_style_bg_opa(s_play_slider, LV_OPA_COVER, 0);
+    lv_obj_set_style_bg_color(s_play_slider, lv_color_hex(COLOR_CARD), 0);
+    lv_obj_set_style_bg_opa(s_play_slider, LV_OPA_COVER, LV_PART_INDICATOR);
+    lv_obj_set_style_bg_color(s_play_slider, lv_color_hex(COLOR_PLAY), LV_PART_INDICATOR);
+    lv_obj_set_style_bg_opa(s_play_slider, LV_OPA_COVER, LV_PART_KNOB);
+    lv_obj_set_style_bg_color(s_play_slider, lv_color_hex(COLOR_TEXT), LV_PART_KNOB);
+    lv_obj_set_style_pad_all(s_play_slider, 6, LV_PART_KNOB);
+    for (lv_event_code_t c : {LV_EVENT_PRESSED, LV_EVENT_VALUE_CHANGED, LV_EVENT_RELEASED, LV_EVENT_PRESS_LOST}) {
+        lv_obj_add_event_cb(s_play_slider, on_play_slider, c, nullptr);
+    }
+
+    lv_obj_t *times = plain(s_scr_play);
+    lv_obj_set_size(times, LV_PCT(100), LV_SIZE_CONTENT);
+    lv_obj_set_flex_flow(times, LV_FLEX_FLOW_ROW);
+    lv_obj_set_flex_align(times, LV_FLEX_ALIGN_SPACE_BETWEEN, LV_FLEX_ALIGN_CENTER, LV_FLEX_ALIGN_CENTER);
+    s_play_time = lv_label_create(times);
+    s_play_len = lv_label_create(times);
+    for (lv_obj_t *l : {s_play_time, s_play_len}) {
+        lv_obj_set_style_text_font(l, phone_font_by_size(16), 0);
+        lv_obj_set_style_text_color(l, lv_color_hex(COLOR_SUB), 0);
+        lv_label_set_text(l, "0:00");
+    }
+
+    lv_obj_t *row = plain(s_scr_play);
+    lv_obj_set_size(row, LV_PCT(100), LV_SIZE_CONTENT);
+    lv_obj_set_flex_flow(row, LV_FLEX_FLOW_ROW);
+    lv_obj_set_flex_align(row, LV_FLEX_ALIGN_CENTER, LV_FLEX_ALIGN_CENTER, LV_FLEX_ALIGN_CENTER);
+    lv_obj_set_style_pad_column(row, 32, 0);
+    const char *const skips[] = {"-10", "+10"};
+    lv_obj_t *skip_btns[2];
+    for (int k = 0; k < 2; k++) {
+        skip_btns[k] = circle_button(row, 64, COLOR_CARD, on_play_skip,
+                                     reinterpret_cast<void *>(static_cast<intptr_t>(k ? 1 : -1)));
+        lv_obj_t *l = lv_label_create(skip_btns[k]);
+        lv_label_set_text(l, skips[k]);
+        lv_obj_set_style_text_font(l, phone_font_by_size(16), 0);
+        lv_obj_center(l);
+    }
+    /* ▶/⏸ between the skips: pause or resume the player, or start it where it was left */
+    lv_obj_t *play = circle_button(row, BUTTON_D, COLOR_PLAY, [](lv_event_t *) {
+        if (s_playing) {
+            s_paused = !s_paused;
+            show_play_view();
+        } else {
+            play_from(s_play_pending);
+        }
+    }, nullptr);
+    lv_obj_move_to_index(play, 1);
+    s_play_icon = lv_label_create(play);
+    lv_obj_set_style_text_font(s_play_icon, &lv_font_montserrat_44, 0);
+    lv_obj_set_style_text_color(s_play_icon, lv_color_hex(COLOR_BG), 0);
+    lv_label_set_text(s_play_icon, LV_SYMBOL_PLAY);
+    lv_obj_center(s_play_icon);
+
+    s_play_msg = lv_label_create(s_scr_play);
+    lv_obj_set_style_text_font(s_play_msg, phone_font_by_size(16), 0);
+    lv_obj_set_style_text_color(s_play_msg, lv_color_hex(COLOR_SUB), 0);
+    lv_obj_set_style_text_align(s_play_msg, LV_TEXT_ALIGN_CENTER, 0);
+    lv_obj_set_width(s_play_msg, LV_PCT(100));
+    lv_label_set_long_mode(s_play_msg, LV_LABEL_LONG_MODE_WRAP);
+    lv_label_set_text(s_play_msg, "");
+
+    s_play_del = lv_button_create(s_scr_play);
+    lv_obj_remove_style_all(s_play_del);
+    lv_obj_set_size(s_play_del, LV_SIZE_CONTENT, 52);
+    lv_obj_set_style_pad_hor(s_play_del, 28, 0);
+    lv_obj_set_style_radius(s_play_del, 26, 0);
+    lv_obj_set_style_bg_opa(s_play_del, LV_OPA_COVER, 0);
+    lv_obj_set_style_opa(s_play_del, LV_OPA_80, LV_STATE_PRESSED);
+    lv_obj_add_event_cb(s_play_del, on_play_delete, LV_EVENT_CLICKED, nullptr);
+    s_play_del_label = lv_label_create(s_play_del);
+    lv_obj_set_style_text_font(s_play_del_label, phone_font_by_size(20), 0);
+    lv_obj_center(s_play_del_label);
+    disarm_play_delete();       /* the card colour and "Delete" */
 }
 
 void build_ui()
@@ -1350,6 +1685,9 @@ bool PhoneRecorder::run()
         clear_peaks();
     }
     build_ui();
+    if (s_playing) {
+        fill_player();                    /* the file playing, from what the player was given */
+    }
     show_screen(s_recording ? Screen::Rec : s_playing ? Screen::Play : Screen::List);
     lv_timer_create(on_timer, 50, nullptr);
     return true;
@@ -1368,9 +1706,7 @@ bool PhoneRecorder::back()
         return true;
     }
     if (s_root && s_screen == Screen::Play) {
-        stop_playback();
-        s_play_index = -1;
-        show_screen(Screen::List);
+        leave_player();
         return true;
     }
     return notifyCoreClosed();
