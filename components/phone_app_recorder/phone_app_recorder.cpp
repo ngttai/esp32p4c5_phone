@@ -137,20 +137,27 @@ struct Entry {
     }
 };
 
+/* Three screens of the same size in the app's root, one shown at a time: the list of recordings, the recording
+ * running and the player */
+enum class Screen { List, Rec, Play };
+Screen s_screen = Screen::List;
+
 lv_obj_t *s_root;
+lv_obj_t *s_scr_list;
+lv_obj_t *s_scr_rec;
+lv_obj_t *s_scr_play;
 lv_obj_t *s_time;
 lv_obj_t *s_state;
-lv_obj_t *s_wave;
-lv_obj_t *s_button;
-lv_obj_t *s_button_mark;
+lv_obj_t *s_wave;                       // moved into the Rec or the Play screen
+lv_obj_t *s_button;                     // the red record button floating over the list
+lv_obj_t *s_rec_strip;                  // "Recording 0:42" on the list while recording
+lv_obj_t *s_strip_label;
+lv_obj_t *s_gear;
 lv_obj_t *s_list;
 lv_obj_t *s_empty;
 std::vector<Entry> s_entries;
 std::vector<lv_obj_t *> s_subs;         // second line of each row
-std::vector<lv_obj_t *> s_dels;         // delete button of each row
 int s_play_index = -1;                  // row playing (or paused)
-int s_del_armed = -1;                   // row whose delete asks again
-uint32_t s_del_armed_until;
 bool s_was_recording;
 bool s_was_playing;
 
@@ -515,17 +522,10 @@ std::string path_of(const std::string &name)
     return std::string(REC_DIR) + "/" + name;
 }
 
-void update_row(int i);
 void show_list();
-
-void disarm_delete()
-{
-    if (s_del_armed >= 0 && s_del_armed < static_cast<int>(s_dels.size())) {
-        lv_obj_set_style_bg_color(s_dels[s_del_armed], lv_color_hex(COLOR_CARD), 0);
-        lv_label_set_text(lv_obj_get_child(s_dels[s_del_armed], 0), LV_SYMBOL_TRASH);
-    }
-    s_del_armed = -1;
-}
+void show_idle_state();
+void show_list_chrome();
+void show_screen(Screen s);
 
 /* Starts the player on the file named in s_play_path (and its rate, channels and total set before), from byte `start` */
 void start_play_task(uint32_t start)
@@ -544,20 +544,17 @@ void start_play_task(uint32_t start)
     }
 }
 
-void start_playing(int i)
+/* The Play screen of row i, playing from the start */
+void open_player(int i)
 {
     stop_playback();
-    const int old = s_play_index;
     strlcpy(s_play_path, path_of(s_entries[i].name).c_str(), sizeof(s_play_path));
     s_play_index = i;
     s_play_total = s_entries[i].bytes;
     s_play_rate = s_entries[i].rate;
     s_play_ch = s_entries[i].channels;
+    show_screen(Screen::Play);
     start_play_task(0);
-    if (old >= 0) {
-        update_row(old);
-    }
-    update_row(i);
 }
 
 void on_row(lv_event_t *e)
@@ -566,40 +563,7 @@ void on_row(lv_event_t *e)
     if (i < 0 || i >= static_cast<int>(s_entries.size()) || s_recording) {
         return;
     }
-    disarm_delete();
-    if (i == s_play_index && s_playing) {
-        s_paused = !s_paused;
-        update_row(i);
-    } else {
-        start_playing(i);
-    }
-}
-
-/* First tap arms the button for 3 s, the second one deletes */
-void on_delete(lv_event_t *e)
-{
-    const int i = static_cast<int>(reinterpret_cast<intptr_t>(lv_event_get_user_data(e)));
-    if (i < 0 || i >= static_cast<int>(s_entries.size())) {
-        return;
-    }
-    if (s_del_armed != i || lv_tick_get() >= s_del_armed_until) {
-        disarm_delete();
-        s_del_armed = i;
-        s_del_armed_until = lv_tick_get() + 3000;
-        lv_obj_set_style_bg_color(s_dels[i], lv_color_hex(COLOR_DANGER), 0);
-        lv_label_set_text(lv_obj_get_child(s_dels[i], 0), T("Xóa?", "Delete?"));
-        return;
-    }
-    s_del_armed = -1;
-    if (i == s_play_index) {
-        stop_playback();
-        s_play_index = -1;
-    }
-    const std::string path = path_of(s_entries[i].name);
-    if (unlink(path.c_str()) != 0) {
-        ESP_LOGW(TAG, "cannot delete %s", path.c_str());
-    }
-    show_list();
+    open_player(i);
 }
 
 void update_row(int i)
@@ -608,24 +572,13 @@ void update_row(int i)
         return;
     }
     const Entry &e = s_entries[i];
-    lv_obj_t *row = lv_obj_get_parent(s_subs[i]);
-    const bool active = i == s_play_index && s_playing;
-    lv_obj_set_style_bg_color(row, lv_color_hex(active ? COLOR_ROW_ON : COLOR_CARD), 0);
-    lv_obj_t *icon = lv_obj_get_child(row, 0);
-    lv_label_set_text(icon, active && !s_paused ? LV_SYMBOL_PAUSE : LV_SYMBOL_PLAY);
-    lv_obj_set_style_text_color(icon, lv_color_hex(active ? COLOR_PLAY : COLOR_SUB), 0);
-    std::string text;
-    if (active) {
-        text = mmss(s_play_pos / e.byte_rate()) + " / " + mmss(e.bytes / e.byte_rate());
-    } else {
-        text = mmss(e.bytes / e.byte_rate()) + "  ·  " + size_text(e.bytes);
-        /* what differs from the default (16 kHz mono) */
-        if (e.channels == 2) {
-            text += "  ·  Stereo";
-        }
-        if (e.rate != 16000) {
-            text += "  ·  " + std::to_string(e.rate / 1000) + " kHz";
-        }
+    std::string text = mmss(e.bytes / e.byte_rate()) + "  ·  " + size_text(e.bytes);
+    /* what differs from the default (16 kHz mono) */
+    if (e.channels == 2) {
+        text += "  ·  Stereo";
+    }
+    if (e.rate != 16000) {
+        text += "  ·  " + std::to_string(e.rate / 1000) + " kHz";
     }
     lv_label_set_text(s_subs[i], text.c_str());
 }
@@ -637,6 +590,10 @@ void show_list()
         while (dirent *de = readdir(d)) {
             const std::string name = de->d_name;
             if (name.size() > 4 && strcasecmp(name.c_str() + name.size() - 4, ".wav") == 0) {
+                /* the file being recorded shows once it ends */
+                if (s_recording && path_of(name) == s_rec_path) {
+                    continue;
+                }
                 Entry e = {name, 0, 16000, 1};
                 wav_info(path_of(name).c_str(), &e.bytes, &e.rate, &e.channels);
                 s_entries.push_back(e);
@@ -660,8 +617,6 @@ void show_list()
     }
     lv_obj_clean(s_list);
     s_subs.clear();
-    s_dels.clear();
-    s_del_armed = -1;
     if (s_entries.empty()) {
         lv_obj_remove_flag(s_empty, LV_OBJ_FLAG_HIDDEN);
     } else {
@@ -671,44 +626,35 @@ void show_list()
         void *user = reinterpret_cast<void *>(static_cast<intptr_t>(i));
         lv_obj_t *row = lv_button_create(s_list);
         lv_obj_remove_style_all(row);
-        lv_obj_set_size(row, LV_PCT(100), 68);
+        lv_obj_set_size(row, LV_PCT(100), 72);
         lv_obj_set_style_radius(row, 14, 0);
         lv_obj_set_style_bg_opa(row, LV_OPA_COVER, 0);
         lv_obj_set_style_bg_color(row, lv_color_hex(COLOR_CARD), 0);
         lv_obj_set_style_bg_color(row, lv_color_hex(COLOR_ROW_ON), LV_STATE_PRESSED);
+        lv_obj_set_style_opa(row, LV_OPA_50, LV_STATE_DISABLED);
         lv_obj_add_event_cb(row, on_row, LV_EVENT_SHORT_CLICKED, user);
+        if (s_recording) {
+            lv_obj_add_state(row, LV_STATE_DISABLED);   /* recording and playing exclude each other */
+        }
 
         lv_obj_t *icon = lv_label_create(row);
+        lv_label_set_text(icon, LV_SYMBOL_PLAY);
         lv_obj_set_style_text_font(icon, &lv_font_montserrat_24, 0);
+        lv_obj_set_style_text_color(icon, lv_color_hex(COLOR_SUB), 0);
         lv_obj_align(icon, LV_ALIGN_LEFT_MID, 18, 0);
 
         lv_obj_t *title = lv_label_create(row);
         lv_label_set_text(title, title_of(s_entries[i].name).c_str());
         lv_obj_set_style_text_font(title, phone_font_by_size(20), 0);
-        lv_obj_set_width(title, 300);
+        lv_obj_set_width(title, 360);
         lv_label_set_long_mode(title, LV_LABEL_LONG_MODE_DOTS);
-        lv_obj_align(title, LV_ALIGN_TOP_LEFT, 60, 10);
+        lv_obj_align(title, LV_ALIGN_TOP_LEFT, 60, 12);
 
         lv_obj_t *sub = lv_label_create(row);
         lv_obj_set_style_text_font(sub, phone_font_by_size(16), 0);
         lv_obj_set_style_text_color(sub, lv_color_hex(COLOR_SUB), 0);
-        lv_obj_align(sub, LV_ALIGN_BOTTOM_LEFT, 60, -10);
+        lv_obj_align(sub, LV_ALIGN_BOTTOM_LEFT, 60, -12);
         s_subs.push_back(sub);
-
-        lv_obj_t *del = lv_button_create(row);
-        lv_obj_remove_style_all(del);
-        lv_obj_set_size(del, 76, 48);
-        lv_obj_set_style_radius(del, 12, 0);
-        lv_obj_set_style_bg_opa(del, LV_OPA_COVER, 0);
-        lv_obj_set_style_bg_color(del, lv_color_hex(COLOR_CARD), 0);
-        lv_obj_align(del, LV_ALIGN_RIGHT_MID, -10, 0);
-        lv_obj_add_event_cb(del, on_delete, LV_EVENT_CLICKED, user);
-        lv_obj_t *mark = lv_label_create(del);
-        lv_label_set_text(mark, LV_SYMBOL_TRASH);
-        lv_obj_set_style_text_color(mark, lv_color_hex(COLOR_SUB), 0);
-        lv_obj_set_style_text_font(mark, phone_font_by_size(16), 0);
-        lv_obj_center(mark);
-        s_dels.push_back(del);
 
         update_row(i);
     }
@@ -736,15 +682,6 @@ void new_path()
     }
 }
 
-void show_button()
-{
-    const bool rec = s_recording;
-    lv_obj_set_size(s_button_mark, rec ? 34 : 40, rec ? 34 : 40);
-    lv_obj_set_style_radius(s_button_mark, rec ? 6 : LV_RADIUS_CIRCLE, 0);
-    lv_obj_set_style_bg_color(s_button_mark, lv_color_hex(rec ? 0xFFFFFF : COLOR_REC), 0);
-    lv_obj_set_style_bg_color(s_button, lv_color_hex(rec ? COLOR_REC : 0xFFFFFF), 0);
-}
-
 void show_idle_state()
 {
     const int64_t free_bytes = card_free();
@@ -759,12 +696,68 @@ void show_idle_state()
     lv_label_set_text(s_state, secs >= 3600 ? t : T("Thẻ nhớ sắp đầy", "The memory card is almost full"));
 }
 
+/* "Recording 0:42 · Paused" on the strip of the list */
+void show_strip_text()
+{
+    std::string t = std::string(T("Đang ghi ", "Recording ")) + mmss(s_rec_bytes / s_rec_byte_rate);
+    if (s_rec_paused) {
+        t += T(" · Tạm dừng", " · Paused");
+    }
+    if (strcmp(lv_label_get_text(s_strip_label), t.c_str()) != 0) {
+        lv_label_set_text(s_strip_label, t.c_str());
+    }
+}
+
+/* What the list shows around the rows depends on a recording running: the red strip, or the record button */
+void show_list_chrome()
+{
+    if (s_recording) {
+        lv_obj_remove_flag(s_rec_strip, LV_OBJ_FLAG_HIDDEN);
+        lv_obj_add_flag(s_button, LV_OBJ_FLAG_HIDDEN);
+        lv_obj_add_state(s_gear, LV_STATE_DISABLED);
+        show_strip_text();
+    } else {
+        lv_obj_add_flag(s_rec_strip, LV_OBJ_FLAG_HIDDEN);
+        lv_obj_remove_flag(s_button, LV_OBJ_FLAG_HIDDEN);
+        lv_obj_remove_state(s_gear, LV_STATE_DISABLED);
+    }
+}
+
+/* Shows one screen and hides the two others; the wave goes into the Rec or the Play screen */
+void show_screen(Screen s)
+{
+    s_screen = s;
+    lv_obj_t *const screens[] = {s_scr_list, s_scr_rec, s_scr_play};
+    for (int i = 0; i < 3; i++) {
+        if (i == static_cast<int>(s)) {
+            lv_obj_remove_flag(screens[i], LV_OBJ_FLAG_HIDDEN);
+        } else {
+            lv_obj_add_flag(screens[i], LV_OBJ_FLAG_HIDDEN);
+        }
+    }
+    switch (s) {
+    case Screen::List:
+        show_list();
+        show_idle_state();
+        show_list_chrome();
+        break;
+    case Screen::Rec:
+        lv_obj_set_parent(s_wave, s_scr_rec);
+        lv_obj_move_to_index(s_wave, 2);        /* under the title and the time */
+        break;
+    case Screen::Play:
+        lv_obj_set_parent(s_wave, s_scr_play);
+        lv_obj_move_to_index(s_wave, 1);        /* under the title */
+        break;
+    }
+}
+
+/* The record button: starts a recording and shows it */
 void on_record(lv_event_t *)
 {
-    disarm_delete();
     if (s_recording) {
-        stop_recording();
-        return;     /* the timer shows the end */
+        show_screen(Screen::Rec);
+        return;
     }
     if (card_free() < MIN_FREE) {
         lv_label_set_text(s_state, card_free() < 0 ? T("Không có thẻ nhớ", "No memory card")
@@ -772,11 +765,7 @@ void on_record(lv_event_t *)
         return;
     }
     stop_playback();
-    if (s_play_index >= 0) {
-        const int old = s_play_index;
-        s_play_index = -1;
-        update_row(old);
-    }
+    s_play_index = -1;
     new_path();
     s_rec_stop = false;
     s_rec_paused = false;
@@ -788,8 +777,7 @@ void on_record(lv_event_t *)
         s_recording = false;
         return;
     }
-    lv_label_set_text(s_state, T("Đang ghi...", "Recording..."));
-    show_button();
+    show_screen(Screen::Rec);
 }
 
 void on_wave_draw(lv_event_t *e)
@@ -823,9 +811,6 @@ void on_timer(lv_timer_t *)
     if (!s_root) {
         return;
     }
-    if (s_del_armed >= 0 && lv_tick_get() >= s_del_armed_until) {
-        disarm_delete();
-    }
     static uint32_t shown_peaks;
     if (s_peak_count != shown_peaks) {
         shown_peaks = s_peak_count;
@@ -833,14 +818,17 @@ void on_timer(lv_timer_t *)
     }
     if (s_recording) {
         lv_label_set_text(s_time, mmss(s_rec_bytes / s_rec_byte_rate).c_str());
+        if (s_screen == Screen::List) {
+            show_strip_text();
+        }
         s_was_recording = true;
     } else if (s_was_recording) {
-        /* the recording just ended: the wave goes flat */
+        /* the recording just ended: back to the list, the new file first, and why it ended early */
         s_was_recording = false;
         lv_label_set_text(s_time, "0:00");
         clear_peaks();
         lv_obj_invalidate(s_wave);
-        show_button();
+        show_screen(Screen::List);
         switch (s_rec_error.load()) {
         case REC_ERR_MIC:
             lv_label_set_text(s_state, T("Không mở được micro (Trợ lý AI đang dùng?)",
@@ -854,25 +842,17 @@ void on_timer(lv_timer_t *)
             lv_label_set_text(s_state, T("Thẻ nhớ đã đầy: đã lưu bản ghi", "The memory card is full: recording saved"));
             break;
         default:
-            show_idle_state();
             break;
         }
-        show_list();
     }
-    if (s_play_index >= 0) {
-        if (s_playing) {
-            update_row(s_play_index);
-            s_was_playing = true;
-        } else if (s_was_playing) {
-            s_was_playing = false;
-            clear_peaks();
-            lv_obj_invalidate(s_wave);
-            const int i = s_play_index;
-            s_play_index = -1;
-            update_row(i);
-            if (s_play_failed) {
-                lv_label_set_text(s_state, T("Loa đang được dùng", "The speaker is in use"));
-            }
+    if (s_playing) {
+        s_was_playing = true;
+    } else if (s_was_playing) {
+        s_was_playing = false;
+        clear_peaks();
+        lv_obj_invalidate(s_wave);
+        if (s_play_failed) {
+            lv_label_set_text(s_state, T("Loa đang được dùng", "The speaker is in use"));
         }
     }
 }
@@ -936,7 +916,8 @@ void on_option(lv_event_t *e)
     }
 }
 
-void build_sheet(lv_obj_t *root)
+/* The settings sheet over the app (child of root) and its gear in the title row of the list (header) */
+void build_sheet(lv_obj_t *root, lv_obj_t *header)
 {
     /* a shade over the app; a tap on it closes the sheet */
     s_sheet = lv_obj_create(root);
@@ -945,6 +926,7 @@ void build_sheet(lv_obj_t *root)
     lv_obj_set_size(s_sheet, LV_PCT(100), LV_PCT(100));
     lv_obj_set_style_bg_opa(s_sheet, LV_OPA_60, 0);
     lv_obj_set_style_bg_color(s_sheet, lv_color_hex(0x000000), 0);
+    lv_obj_set_style_pad_hor(s_sheet, 16, 0);
     lv_obj_remove_flag(s_sheet, LV_OBJ_FLAG_SCROLLABLE);
     lv_obj_add_event_cb(s_sheet, [](lv_event_t *e) {
         if (lv_event_get_target_obj(e) == s_sheet) {
@@ -955,7 +937,7 @@ void build_sheet(lv_obj_t *root)
     lv_obj_t *card = lv_obj_create(s_sheet);
     lv_obj_remove_style_all(card);
     lv_obj_set_size(card, LV_PCT(100), LV_SIZE_CONTENT);
-    lv_obj_align(card, LV_ALIGN_TOP_MID, 0, 70);
+    lv_obj_align(card, LV_ALIGN_TOP_MID, 0, 86);
     lv_obj_set_style_bg_opa(card, LV_OPA_COVER, 0);
     lv_obj_set_style_bg_color(card, lv_color_hex(COLOR_CARD), 0);
     lv_obj_set_style_radius(card, 18, 0);
@@ -1004,85 +986,112 @@ void build_sheet(lv_obj_t *root)
     lv_obj_set_style_text_font(note, phone_font_by_size(16), 0);
     show_options();
 
-    /* the gear, top right of the app */
-    lv_obj_t *gear = lv_button_create(root);
-    lv_obj_remove_style_all(gear);
-    lv_obj_add_flag(gear, LV_OBJ_FLAG_FLOATING);
-    lv_obj_set_size(gear, 56, 56);
-    lv_obj_align(gear, LV_ALIGN_TOP_RIGHT, 0, -6);
-    lv_obj_set_style_radius(gear, LV_RADIUS_CIRCLE, 0);
-    lv_obj_set_style_bg_opa(gear, LV_OPA_COVER, LV_STATE_PRESSED);
-    lv_obj_set_style_bg_color(gear, lv_color_hex(COLOR_CARD), LV_STATE_PRESSED);
-    lv_obj_add_event_cb(gear, [](lv_event_t *) {
+    /* the gear, right of the title; not while recording */
+    s_gear = lv_button_create(header);
+    lv_obj_remove_style_all(s_gear);
+    lv_obj_set_size(s_gear, 56, 56);
+    lv_obj_set_style_radius(s_gear, LV_RADIUS_CIRCLE, 0);
+    lv_obj_set_style_bg_opa(s_gear, LV_OPA_COVER, LV_STATE_PRESSED);
+    lv_obj_set_style_bg_color(s_gear, lv_color_hex(COLOR_CARD), LV_STATE_PRESSED);
+    lv_obj_set_style_opa(s_gear, LV_OPA_50, LV_STATE_DISABLED);
+    lv_obj_add_event_cb(s_gear, [](lv_event_t *) {
+        if (s_recording) {
+            return;
+        }
         show_options();
         lv_obj_remove_flag(s_sheet, LV_OBJ_FLAG_HIDDEN);
         lv_obj_move_foreground(s_sheet);
     }, LV_EVENT_CLICKED, nullptr);
-    lv_obj_t *gl = lv_label_create(gear);
+    lv_obj_t *gl = lv_label_create(s_gear);
     lv_label_set_text(gl, LV_SYMBOL_SETTINGS);
     lv_obj_set_style_text_color(gl, lv_color_hex(COLOR_SUB), 0);
     lv_obj_set_style_text_font(gl, &lv_font_montserrat_24, 0);
     lv_obj_center(gl);
 }
 
-void build_ui()
+/* A screen of the app: fills the root, a column of its parts, hidden until show_screen() */
+lv_obj_t *make_screen(lv_obj_t *root)
 {
-    lv_obj_t *root = plain(lv_screen_active());
-    s_root = root;
-    lv_obj_set_size(root, LV_PCT(100), LV_PCT(100));
-    lv_obj_set_style_bg_opa(root, LV_OPA_COVER, 0);
-    lv_obj_set_style_bg_color(root, lv_color_hex(COLOR_BG), 0);
-    lv_obj_set_style_text_color(root, lv_color_hex(COLOR_TEXT), 0);
-    lv_obj_set_style_text_font(root, phone_font_by_size(20), 0);
-    lv_obj_set_style_pad_hor(root, 16, 0);
-    lv_obj_set_style_pad_top(root, 16, 0);
-    lv_obj_set_style_pad_bottom(root, 40, 0);       /* the list ends above the navigation strip */
-    lv_obj_set_style_pad_row(root, 12, 0);
-    lv_obj_set_flex_flow(root, LV_FLEX_FLOW_COLUMN);
-    lv_obj_set_flex_align(root, LV_FLEX_ALIGN_START, LV_FLEX_ALIGN_CENTER, LV_FLEX_ALIGN_CENTER);
-    lv_obj_add_event_cb(root, [](lv_event_t *) {
-        s_root = nullptr;
-    }, LV_EVENT_DELETE, nullptr);
+    lv_obj_t *scr = plain(root);
+    lv_obj_set_size(scr, LV_PCT(100), LV_PCT(100));
+    lv_obj_set_style_pad_hor(scr, 16, 0);
+    lv_obj_set_style_pad_top(scr, 16, 0);
+    lv_obj_set_style_pad_bottom(scr, 40, 0);        /* above the navigation strip */
+    lv_obj_set_style_pad_row(scr, 12, 0);
+    lv_obj_set_flex_flow(scr, LV_FLEX_FLOW_COLUMN);
+    lv_obj_set_flex_align(scr, LV_FLEX_ALIGN_START, LV_FLEX_ALIGN_CENTER, LV_FLEX_ALIGN_CENTER);
+    return scr;
+}
 
-    s_time = lv_label_create(root);
-    lv_obj_set_style_text_font(s_time, &lv_font_montserrat_44, 0);
-    lv_label_set_text(s_time, "0:00");
+lv_obj_t *make_title(lv_obj_t *parent, const char *text)
+{
+    lv_obj_t *title = lv_label_create(parent);
+    lv_label_set_text(title, text);
+    lv_obj_set_style_text_font(title, phone_font_by_size(24), 0);
+    return title;
+}
 
-    s_state = lv_label_create(root);
+void forget_ui()
+{
+    s_root = nullptr;
+    s_scr_list = s_scr_rec = s_scr_play = nullptr;
+    s_time = s_state = s_wave = s_button = nullptr;
+    s_rec_strip = s_strip_label = s_gear = nullptr;
+    s_list = s_empty = s_sheet = nullptr;
+    s_subs.clear();
+}
+
+/* ① the list: title and gear, state, the red strip while recording, the rows, the record button over them */
+void build_list(lv_obj_t *root)
+{
+    s_scr_list = make_screen(root);
+
+    lv_obj_t *header = plain(s_scr_list);
+    lv_obj_set_size(header, LV_PCT(100), LV_SIZE_CONTENT);
+    lv_obj_set_flex_flow(header, LV_FLEX_FLOW_ROW);
+    lv_obj_set_flex_align(header, LV_FLEX_ALIGN_SPACE_BETWEEN, LV_FLEX_ALIGN_CENTER, LV_FLEX_ALIGN_CENTER);
+    make_title(header, T("Ghi âm", "Recorder"));
+    build_sheet(root, header);
+
+    s_state = lv_label_create(s_scr_list);
     lv_obj_set_style_text_color(s_state, lv_color_hex(COLOR_SUB), 0);
     lv_obj_set_style_text_font(s_state, phone_font_by_size(16), 0);
     lv_obj_set_width(s_state, LV_PCT(100));
-    lv_obj_set_style_text_align(s_state, LV_TEXT_ALIGN_CENTER, 0);
     lv_label_set_long_mode(s_state, LV_LABEL_LONG_MODE_WRAP);
 
-    s_wave = plain(root);
-    lv_obj_set_size(s_wave, LV_PCT(100), WAVE_H);
-    lv_obj_add_event_cb(s_wave, on_wave_draw, LV_EVENT_DRAW_MAIN, nullptr);
+    s_rec_strip = lv_button_create(s_scr_list);
+    lv_obj_remove_style_all(s_rec_strip);
+    lv_obj_set_size(s_rec_strip, LV_PCT(100), 52);
+    lv_obj_set_style_radius(s_rec_strip, 14, 0);
+    lv_obj_set_style_bg_opa(s_rec_strip, LV_OPA_COVER, 0);
+    lv_obj_set_style_bg_color(s_rec_strip, lv_color_hex(COLOR_REC), 0);
+    lv_obj_set_style_opa(s_rec_strip, LV_OPA_80, LV_STATE_PRESSED);
+    lv_obj_set_style_pad_hor(s_rec_strip, 18, 0);
+    lv_obj_set_style_pad_column(s_rec_strip, 10, 0);
+    lv_obj_set_flex_flow(s_rec_strip, LV_FLEX_FLOW_ROW);
+    lv_obj_set_flex_align(s_rec_strip, LV_FLEX_ALIGN_START, LV_FLEX_ALIGN_CENTER, LV_FLEX_ALIGN_CENTER);
+    lv_obj_add_flag(s_rec_strip, LV_OBJ_FLAG_HIDDEN);
+    lv_obj_add_event_cb(s_rec_strip, [](lv_event_t *) {
+        show_screen(Screen::Rec);
+    }, LV_EVENT_CLICKED, nullptr);
+    /* the dot as a shape: the UI fonts have no U+25CF */
+    lv_obj_t *dot = plain(s_rec_strip);
+    lv_obj_set_size(dot, 12, 12);
+    lv_obj_set_style_radius(dot, LV_RADIUS_CIRCLE, 0);
+    lv_obj_set_style_bg_opa(dot, LV_OPA_COVER, 0);
+    lv_obj_set_style_bg_color(dot, lv_color_hex(COLOR_TEXT), 0);
+    lv_obj_remove_flag(dot, LV_OBJ_FLAG_CLICKABLE);
+    s_strip_label = lv_label_create(s_rec_strip);
+    lv_obj_set_style_text_font(s_strip_label, phone_font_by_size(20), 0);
+    lv_label_set_text(s_strip_label, "");
 
-    s_button = lv_button_create(root);
-    lv_obj_remove_style_all(s_button);
-    lv_obj_set_size(s_button, BUTTON_D, BUTTON_D);
-    lv_obj_set_style_radius(s_button, LV_RADIUS_CIRCLE, 0);
-    lv_obj_set_style_bg_opa(s_button, LV_OPA_COVER, 0);
-    lv_obj_set_style_opa(s_button, LV_OPA_80, LV_STATE_PRESSED);
-    lv_obj_add_event_cb(s_button, on_record, LV_EVENT_CLICKED, nullptr);
-    s_button_mark = plain(s_button);
-    lv_obj_set_style_bg_opa(s_button_mark, LV_OPA_COVER, 0);
-    lv_obj_remove_flag(s_button_mark, LV_OBJ_FLAG_CLICKABLE);
-    lv_obj_center(s_button_mark);
-
-    lv_obj_t *caption = lv_label_create(root);
-    lv_label_set_text(caption, T("Bản ghi", "Recordings"));
-    lv_obj_set_style_text_color(caption, lv_color_hex(COLOR_SUB), 0);
-    lv_obj_set_style_text_font(caption, phone_font_by_size(24), 0);
-    lv_obj_set_width(caption, LV_PCT(100));
-
-    s_list = lv_obj_create(root);
+    s_list = lv_obj_create(s_scr_list);
     lv_obj_remove_style_all(s_list);
     lv_obj_set_width(s_list, LV_PCT(100));
     lv_obj_set_flex_grow(s_list, 1);
     lv_obj_set_flex_flow(s_list, LV_FLEX_FLOW_COLUMN);
     lv_obj_set_style_pad_row(s_list, 8, 0);
+    lv_obj_set_style_pad_bottom(s_list, BUTTON_D + 24, 0);     /* the last row scrolls clear of the record button */
     lv_obj_set_scroll_dir(s_list, LV_DIR_VER);
     /* a thin bar while scrolling, as in Settings, in a gap right of the rows */
     lv_obj_set_scrollbar_mode(s_list, LV_SCROLLBAR_MODE_ACTIVE);
@@ -1094,33 +1103,98 @@ void build_ui()
     lv_obj_set_style_pad_right(s_list, 2, LV_PART_SCROLLBAR);
     lv_obj_set_style_pad_ver(s_list, 4, LV_PART_SCROLLBAR);
 
-    s_empty = lv_label_create(root);
+    s_empty = lv_label_create(s_scr_list);
     lv_label_set_text(s_empty, T("Chưa có bản ghi. Chạm nút đỏ để ghi.", "No recordings yet. Tap the red button to record."));
     lv_obj_set_style_text_color(s_empty, lv_color_hex(COLOR_SUB), 0);
     lv_obj_set_style_text_font(s_empty, phone_font_by_size(16), 0);
     lv_obj_add_flag(s_empty, LV_OBJ_FLAG_FLOATING);
-    lv_obj_align(s_empty, LV_ALIGN_BOTTOM_MID, 0, -120);
+    lv_obj_add_flag(s_empty, LV_OBJ_FLAG_HIDDEN);
+    lv_obj_center(s_empty);
+
+    /* the record button floats over the list, above the navigation strip */
+    s_button = lv_button_create(s_scr_list);
+    lv_obj_remove_style_all(s_button);
+    lv_obj_add_flag(s_button, LV_OBJ_FLAG_FLOATING);
+    lv_obj_set_size(s_button, BUTTON_D, BUTTON_D);
+    lv_obj_align(s_button, LV_ALIGN_BOTTOM_MID, 0, -16);
+    lv_obj_set_style_radius(s_button, LV_RADIUS_CIRCLE, 0);
+    lv_obj_set_style_bg_opa(s_button, LV_OPA_COVER, 0);
+    lv_obj_set_style_bg_color(s_button, lv_color_hex(COLOR_REC), 0);
+    lv_obj_set_style_opa(s_button, LV_OPA_80, LV_STATE_PRESSED);
+    lv_obj_set_style_shadow_width(s_button, 24, 0);
+    lv_obj_set_style_shadow_opa(s_button, LV_OPA_50, 0);
+    lv_obj_set_style_shadow_color(s_button, lv_color_hex(0x000000), 0);
+    lv_obj_add_event_cb(s_button, on_record, LV_EVENT_CLICKED, nullptr);
 
     /* the list takes the height left above the navigation strip (a fixed height: it scrolls inside it) */
-    lv_obj_update_layout(root);
-    lv_area_t rc, lc;
-    lv_obj_get_coords(root, &rc);
+    lv_obj_update_layout(s_scr_list);
+    lv_area_t sc, lc;
+    lv_obj_get_coords(s_scr_list, &sc);
     lv_obj_get_coords(s_list, &lc);
-    const int list_h = rc.y2 - lv_obj_get_style_pad_bottom(root, LV_PART_MAIN) - lc.y1;
+    const int list_h = sc.y2 - lv_obj_get_style_pad_bottom(s_scr_list, LV_PART_MAIN) - lc.y1;
     lv_obj_set_flex_grow(s_list, 0);
     lv_obj_set_height(s_list, std::max(list_h, 100));
     lv_obj_add_flag(s_list, LV_OBJ_FLAG_SCROLLABLE);
-    ESP_LOGI(TAG, "list height %d", list_h);
+}
 
-    build_sheet(root);
-    show_button();
-    if (s_recording) {
-        lv_label_set_text(s_state, T("Đang ghi...", "Recording..."));
-        s_was_recording = true;
-    } else {
-        show_idle_state();
-    }
-    show_list();
+/* ② the recording running (Task 3 fills it): title, time, wave, stop */
+void build_rec(lv_obj_t *root)
+{
+    s_scr_rec = make_screen(root);
+    make_title(s_scr_rec, T("Đang ghi", "Recording"));
+
+    s_time = lv_label_create(s_scr_rec);
+    lv_obj_set_style_text_font(s_time, &lv_font_montserrat_44, 0);
+    lv_label_set_text(s_time, "0:00");
+
+    s_wave = plain(s_scr_rec);
+    lv_obj_set_size(s_wave, LV_PCT(100), WAVE_H);
+    lv_obj_add_event_cb(s_wave, on_wave_draw, LV_EVENT_DRAW_MAIN, nullptr);
+
+    lv_obj_t *stop = lv_button_create(s_scr_rec);
+    lv_obj_remove_style_all(stop);
+    lv_obj_set_size(stop, BUTTON_D, BUTTON_D);
+    lv_obj_set_style_radius(stop, LV_RADIUS_CIRCLE, 0);
+    lv_obj_set_style_bg_opa(stop, LV_OPA_COVER, 0);
+    lv_obj_set_style_bg_color(stop, lv_color_hex(COLOR_REC), 0);
+    lv_obj_set_style_opa(stop, LV_OPA_80, LV_STATE_PRESSED);
+    lv_obj_add_event_cb(stop, [](lv_event_t *) {
+        stop_recording();       /* the timer sees the end and shows the list */
+    }, LV_EVENT_CLICKED, nullptr);
+    lv_obj_t *mark = plain(stop);
+    lv_obj_set_size(mark, 34, 34);
+    lv_obj_set_style_radius(mark, 6, 0);
+    lv_obj_set_style_bg_opa(mark, LV_OPA_COVER, 0);
+    lv_obj_set_style_bg_color(mark, lv_color_hex(COLOR_TEXT), 0);
+    lv_obj_remove_flag(mark, LV_OBJ_FLAG_CLICKABLE);
+    lv_obj_center(mark);
+}
+
+/* ③ the player (Task 4 fills it) */
+void build_play(lv_obj_t *root)
+{
+    s_scr_play = make_screen(root);
+    make_title(s_scr_play, T("Phát", "Playing"));
+}
+
+void build_ui()
+{
+    lv_obj_t *root = plain(lv_screen_active());
+    s_root = root;
+    lv_obj_set_size(root, LV_PCT(100), LV_PCT(100));
+    lv_obj_set_style_bg_opa(root, LV_OPA_COVER, 0);
+    lv_obj_set_style_bg_color(root, lv_color_hex(COLOR_BG), 0);
+    lv_obj_set_style_text_color(root, lv_color_hex(COLOR_TEXT), 0);
+    lv_obj_set_style_text_font(root, phone_font_by_size(20), 0);
+    lv_obj_add_event_cb(root, [](lv_event_t *) {
+        forget_ui();
+    }, LV_EVENT_DELETE, nullptr);
+
+    /* the screens fill the root; the sheet (made with the list) stays over them */
+    build_rec(root);
+    build_play(root);
+    build_list(root);
+    lv_obj_move_foreground(s_sheet);
 }
 
 } // namespace
@@ -1147,17 +1221,38 @@ PhoneRecorder::~PhoneRecorder()
 bool PhoneRecorder::run()
 {
     phone_storage_hold(HOLD_NAME);        /* the file being written stays open in the background */
-    s_play_index = -1;
-    s_del_armed = -1;
-    s_was_playing = false;
-    clear_peaks();
+    if (!s_playing) {
+        s_play_index = -1;                /* a playback going on keeps its file */
+    }
+    s_was_recording = s_recording;
+    s_was_playing = s_playing;
+    if (!s_recording && !s_playing) {
+        clear_peaks();
+    }
     build_ui();
+    show_screen(s_recording ? Screen::Rec : s_playing ? Screen::Play : Screen::List);
     lv_timer_create(on_timer, 50, nullptr);
     return true;
 }
 
+/* The sheet closes first; the Rec screen goes back to the list (still recording), the Play screen stops and goes
+ * back; the list closes the app */
 bool PhoneRecorder::back()
 {
+    if (s_sheet && !lv_obj_has_flag(s_sheet, LV_OBJ_FLAG_HIDDEN)) {
+        lv_obj_add_flag(s_sheet, LV_OBJ_FLAG_HIDDEN);
+        return true;
+    }
+    if (s_root && s_screen == Screen::Rec) {
+        show_screen(Screen::List);
+        return true;
+    }
+    if (s_root && s_screen == Screen::Play) {
+        stop_playback();
+        s_play_index = -1;
+        show_screen(Screen::List);
+        return true;
+    }
     return notifyCoreClosed();
 }
 
@@ -1173,9 +1268,9 @@ bool PhoneRecorder::close()
     stop_playback();
     s_was_recording = false;
     s_play_index = -1;
+    s_screen = Screen::List;
     s_entries.clear();
-    s_subs.clear();
-    s_dels.clear();
+    forget_ui();
     phone_storage_release(HOLD_NAME);
     return true;
 }
