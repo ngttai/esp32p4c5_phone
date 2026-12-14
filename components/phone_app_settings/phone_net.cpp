@@ -4,6 +4,7 @@
 #include "phone_locale.h"
 #include "phone_update.h"
 #include "phone_lock.h"
+#include "phone_clock.h"
 #include <atomic>
 #include <cstdio>
 #include <cstdlib>
@@ -13,7 +14,6 @@
 #include "esp_event.h"
 #include "esp_log.h"
 #include "esp_netif.h"
-#include "esp_netif_sntp.h"
 #include "esp_system.h"
 #include "esp_timer.h"
 #include "esp_wifi.h"
@@ -72,7 +72,6 @@ SemaphoreHandle_t s_sta_stopped;       // given on WIFI_EVENT_STA_STOP
 char s_pend_ssid[33] = {};       // user-entered credentials, saved only after GOT_IP
 char s_pend_pass[65] = {};
 std::atomic<bool> s_user_op{false};
-bool s_sntp_started;
 esp_timer_handle_t s_retry;
 
 struct Lock {
@@ -265,26 +264,6 @@ void wake_worker()
     }
 }
 
-void on_time_sync(struct timeval *)
-{
-    Lock l;
-    s_st.time_synced = true;
-    ESP_LOGI(TAG, "Time synced");
-}
-
-void sntp_start_once()
-{
-    if (s_sntp_started) {
-        return;
-    }
-    esp_sntp_config_t cfg = ESP_NETIF_SNTP_DEFAULT_CONFIG("pool.ntp.org");
-    cfg.wait_for_sync = false;
-    cfg.sync_cb = on_time_sync;
-    if (esp_netif_sntp_init(&cfg) == ESP_OK) {
-        s_sntp_started = true;
-    }
-}
-
 void on_event(void *, esp_event_base_t base, int32_t id, void *data)
 {
     if (base == WIFI_EVENT) {
@@ -332,7 +311,7 @@ void on_event(void *, esp_event_base_t base, int32_t id, void *data)
             }
         }
     } else if (base == IP_EVENT && id == IP_EVENT_PPP_GOT_IP) {
-        sntp_start_once();          /* booted on 4G with no Wi-Fi: the clock still needs SNTP (TLS checks dates) */
+        phone_clock_net_up();       /* booted on 4G with no Wi-Fi: the clock still needs SNTP (TLS checks dates) */
     } else if (base == IP_EVENT && id == IP_EVENT_STA_GOT_IP) {
         auto *ev = static_cast<ip_event_got_ip_t *>(data);
         wifi_ap_record_t ap = {};
@@ -363,7 +342,7 @@ void on_event(void *, esp_event_base_t base, int32_t id, void *data)
             s_fail = 0;
         }
         ESP_LOGI(TAG, "Wifi up %s", s_st.ip);
-        sntp_start_once();
+        phone_clock_net_up();
         phone_cell_wifi_changed();
     }
 }
@@ -539,6 +518,7 @@ extern "C" void phone_net_get_status(phone_net_status_t *out)
     }
     Lock l;
     *out = s_st;
+    out->time_synced = phone_clock_synced();    /* SNTP is phone_clock's */
 }
 
 extern "C" bool phone_net_online(void)

@@ -16,11 +16,14 @@
 #include "phone_fonts.h"
 #include "phone_locale.h"
 #include "phone_cell.h"
+#include "phone_clock.h"
+#include "phone_clock_fmt.h"
 #include "driver/gpio.h"
 #include "esp_pm.h"
 #include "phone_pm.h"
 #include "phone_net.h"
 #include "phone_power.h"
+#include "phone_wallpaper.h"
 
 #define TAG "ph.lock"
 
@@ -90,95 +93,6 @@ void wifi_power_save(bool on)
     }
 }
 
-/* ---------------- blurred wallpaper (built once at boot) ---------------- */
-
-constexpr int BLUR_RADIUS = 12;
-constexpr int BLUR_PASSES = 3;       // three box blurs approximate a Gaussian
-constexpr int DARKEN_PCT = 65;       // keep 65 % of the brightness so white text stays readable
-
-lv_image_dsc_t s_wall_dsc;
-std::atomic<bool> s_wall_ready{false};
-
-/* One box blur pass over n pixels of 3 bytes, step bytes apart, with edge clamping. */
-void box_blur_line(uint8_t *px, int n, int step, uint8_t *tmp)
-{
-    for (int i = 0; i < n; i++) {
-        memcpy(tmp + i * 3, px + i * step, 3);
-    }
-    const int win = 2 * BLUR_RADIUS + 1;
-    for (int c = 0; c < 3; c++) {
-        int sum = 0;
-        for (int k = -BLUR_RADIUS; k <= BLUR_RADIUS; k++) {
-            sum += tmp[LV_CLAMP(0, k, n - 1) * 3 + c];
-        }
-        for (int i = 0; i < n; i++) {
-            px[i * step + c] = static_cast<uint8_t>(sum / win);
-            sum += tmp[LV_MIN(i + BLUR_RADIUS + 1, n - 1) * 3 + c] - tmp[LV_MAX(i - BLUR_RADIUS, 0) * 3 + c];
-        }
-    }
-}
-
-void blur_task(void *)
-{
-    const lv_image_dsc_t *src = &esp_brookesia_image_middle_wallpaper_dark_480_480;
-    const int sw = src->header.w;
-    const int sh = src->header.h;
-    const int w = BSP_LCD_H_RES;
-    const int h = BSP_LCD_V_RES;
-    const int stride = w * 3;
-    uint8_t *buf = static_cast<uint8_t *>(heap_caps_malloc(stride * h, MALLOC_CAP_SPIRAM));
-    uint8_t *tmp = static_cast<uint8_t *>(heap_caps_malloc(LV_MAX(w, h) * 3, MALLOC_CAP_DEFAULT));
-    if (!buf || !tmp || src->header.cf != LV_COLOR_FORMAT_RGB888) {
-        ESP_LOGW(TAG, "Wallpaper blur skipped");
-        heap_caps_free(buf);
-        heap_caps_free(tmp);
-        vTaskDelete(nullptr);
-        return;
-    }
-    const int64_t t0 = esp_timer_get_time();
-    /* Scale the wallpaper to cover the whole screen (center crop, nearest pixel); the blur hides the steps */
-    const int crop_w = LV_MIN(sw, sh * w / h);
-    const int crop_h = LV_MIN(sh, sw * h / w);
-    const int ox = (sw - crop_w) / 2;
-    const int oy = (sh - crop_h) / 2;
-    for (int y = 0; y < h; y++) {
-        const uint8_t *row = src->data + (oy + y * crop_h / h) * sw * 3;
-        uint8_t *dst = buf + y * stride;
-        for (int x = 0; x < w; x++) {
-            memcpy(dst + x * 3, row + (ox + x * crop_w / w) * 3, 3);
-        }
-    }
-    for (int pass = 0; pass < BLUR_PASSES; pass++) {
-        for (int y = 0; y < h; y++) {
-            box_blur_line(buf + y * stride, w, 3, tmp);
-        }
-        for (int x = 0; x < w; x++) {
-            box_blur_line(buf + x * 3, h, stride, tmp);
-        }
-    }
-    /* Darkened and stored as RGB565, the format of the display: drawn as a plain copy instead of a conversion
-     * of each pixel at every redraw (in place: pixel i is read at 3 i before 2 i is written) */
-    auto *out = reinterpret_cast<uint16_t *>(buf);
-    for (int i = 0; i < w * h; i++) {
-        const int b = buf[i * 3] * DARKEN_PCT / 100;
-        const int g = buf[i * 3 + 1] * DARKEN_PCT / 100;
-        const int r = buf[i * 3 + 2] * DARKEN_PCT / 100;
-        out[i] = static_cast<uint16_t>(((r >> 3) << 11) | ((g >> 2) << 5) | (b >> 3));
-    }
-    heap_caps_free(tmp);
-
-    s_wall_dsc = *src;
-    s_wall_dsc.header.cf = LV_COLOR_FORMAT_RGB565;
-    s_wall_dsc.header.w = w;
-    s_wall_dsc.header.h = h;
-    s_wall_dsc.header.stride = w * 2;
-    s_wall_dsc.data_size = w * 2 * h;
-    s_wall_dsc.data = buf;
-    s_wall_ready = true;
-    ESP_LOGI(TAG, "Wallpaper blurred in %d ms", static_cast<int>((esp_timer_get_time() - t0) / 1000));
-    vTaskDelete(nullptr);
-}
-
 /* ---------------- lock screen UI (LVGL context) ---------------- */
 
 constexpr int DIGITS = 4;              // HH MM
@@ -212,6 +126,7 @@ constexpr uint32_t FX_TICK_MS = 33;
 
 struct FlipDigit {
     lv_obj_t *card, *top_lbl, *bot_lbl, *flap, *flap_lbl, *hinge, *shade;
+    lv_obj_t *on_top;           // kept over the flap and shade while flipping (AM/PM on the last card), or null
     int32_t label_ofs_y;
     char current, target, pending, old_ch;
     bool flap_lower, animating;
@@ -226,6 +141,7 @@ struct Ui {
     lv_obj_t *root;
     FlipDigit digits[DIGITS];
     lv_obj_t *date;
+    lv_obj_t *period;          // "AM" / "PM" on the last digit card, hidden in 24-hour format
     lv_obj_t *cell_data;       // top right, as on the status bar: "4G", 4G bars, Wi-Fi, battery %, battery icon
     lv_obj_t *cell_icon;
     lv_obj_t *wifi_icon;
@@ -320,6 +236,9 @@ void flip_start(FlipDigit *d, char next, uint32_t delay_ms, bool force)
     flip_progress(d, 0);
     lv_obj_move_foreground(d->shade);
     lv_obj_move_foreground(d->hinge);
+    if (d->on_top) {
+        lv_obj_move_foreground(d->on_top);
+    }
 
     lv_anim_t a;
     lv_anim_init(&a);
@@ -660,7 +579,12 @@ void update_clock(bool animate, bool intro = false)
     const bool valid = tm.tm_year >= 2025 - 1900;
     char digits[5] = "0000";
     if (valid) {
-        snprintf(digits, sizeof(digits), "%02d%02d", tm.tm_hour, tm.tm_min);
+        int hour = tm.tm_hour;
+        bool pm = false;
+        if (phone_clock_is_12h()) {
+            hour = phone_clock_to_12h(tm.tm_hour, &pm);   /* "01:05 PM": four cards still */
+        }
+        snprintf(digits, sizeof(digits), "%02d%02d", hour, tm.tm_min);
         static const char *const vi_wday[] = {"Chủ Nhật", "Thứ Hai", "Thứ Ba", "Thứ Tư", "Thứ Năm", "Thứ Sáu", "Thứ Bảy"};
         static const char *const en_wday[] = {"Sunday", "Monday", "Tuesday", "Wednesday", "Thursday", "Friday", "Saturday"};
         static const char *const en_mon[] = {"Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"};
@@ -673,6 +597,18 @@ void update_clock(bool animate, bool intro = false)
         lv_label_set_text(s_ui.date, date);
     } else {
         lv_label_set_text(s_ui.date, phone_tr("Chưa có giờ (chờ Wi-Fi)", "Time not set (waiting for Wi-Fi)"));
+    }
+    if (s_ui.period) {
+        const bool h12 = valid && phone_clock_is_12h();
+        if (h12) {
+            const char *p = tm.tm_hour >= 12 ? "PM" : "AM";
+            if (strcmp(lv_label_get_text(s_ui.period), p) != 0) {
+                lv_label_set_text(s_ui.period, p);
+            }
+            lv_obj_remove_flag(s_ui.period, LV_OBJ_FLAG_HIDDEN);
+        } else {
+            lv_obj_add_flag(s_ui.period, LV_OBJ_FLAG_HIDDEN);
+        }
     }
     for (int i = 0; i < DIGITS; i++) {
         if (intro) {
@@ -742,7 +678,11 @@ void build_ui()
     lv_obj_set_size(root, LV_PCT(100), LV_PCT(100));
     lv_obj_set_style_bg_opa(root, LV_OPA_COVER, 0);
     lv_obj_set_style_bg_color(root, lv_color_hex(0x1A1A1A), 0);
-    lv_obj_set_style_bg_image_src(root, s_wall_ready ? &s_wall_dsc : &esp_brookesia_image_middle_wallpaper_dark_480_480, 0);
+    {
+        /* the blurred picture comes from phone_wallpaper (built at boot); the plain one until then */
+        const lv_image_dsc_t *wall = phone_wallpaper_image(PHONE_WALL_LOCK);
+        lv_obj_set_style_bg_image_src(root, wall ? wall : &esp_brookesia_image_middle_wallpaper_dark_480_480, 0);
+    }
     lv_obj_add_flag(root, LV_OBJ_FLAG_CLICKABLE);    // swallow touches meant for the app below
     lv_obj_remove_flag(root, static_cast<lv_obj_flag_t>(LV_OBJ_FLAG_SCROLLABLE | LV_OBJ_FLAG_GESTURE_BUBBLE));
 
@@ -768,6 +708,16 @@ void build_ui()
         }
         make_digit(row, &s_ui.digits[i]);
     }
+    /* AM/PM in the lower right corner of the last card, 12-hour format only (owner's choice 13/12/2026):
+     * 8 px under the digit, 7 px over the card edge for 0-9; made after flap and shade, kept over them */
+    FlipDigit &last = s_ui.digits[DIGITS - 1];
+    s_ui.period = lv_label_create(last.card);
+    lv_obj_set_style_text_font(s_ui.period, phone_font_by_size(20), 0);
+    lv_obj_set_style_text_color(s_ui.period, lv_color_hex(0xC7CBD1), 0);
+    lv_obj_align(s_ui.period, LV_ALIGN_BOTTOM_RIGHT, -6, 0);
+    lv_label_set_text(s_ui.period, "");
+    lv_obj_add_flag(s_ui.period, LV_OBJ_FLAG_HIDDEN);
+    last.on_top = s_ui.period;
 
     lv_obj_t *bar = lv_obj_create(root);
     lv_obj_remove_style_all(bar);
@@ -880,14 +830,25 @@ void below_hide(bool hide)
 }
 
 /* LVGL context. intro: play the flip-in animation (the screen is about to be seen) */
+/* LVGL context: the lock picture in use (it changes in place, so it is set again) */
+void wall_refresh()
+{
+    if (!s_ui.root) {
+        return;
+    }
+    const lv_image_dsc_t *wall = phone_wallpaper_image(PHONE_WALL_LOCK);
+    if (wall) {
+        lv_obj_set_style_bg_image_src(s_ui.root, wall, 0);
+        lv_obj_invalidate(s_ui.root);
+    }
+}
+
 void lock_show(bool intro)
 {
     if (!s_ui.root) {
         build_ui();
     }
-    if (s_wall_ready && lv_obj_get_style_bg_image_src(s_ui.root, LV_PART_MAIN) != &s_wall_dsc) {
-        lv_obj_set_style_bg_image_src(s_ui.root, &s_wall_dsc, 0);
-    }
+    wall_refresh();
     if (lv_obj_has_flag(s_ui.root, LV_OBJ_FLAG_HIDDEN)) {
         s_ui.clock_primed = false;
         knob_set_x(0);
@@ -1104,8 +1065,13 @@ extern "C" void phone_lock_start(void)
         return;
     }
     lv_timer_create(idle_tick, IDLE_TICK_MS, nullptr);
-    /* Low priority: ready long before the first lock screen */
-    xTaskCreate(blur_task, "wall_blur", 3072, nullptr, 1, nullptr);
+    /* Low priority worker: the pictures are ready long before the first lock screen */
+    phone_wallpaper_on_change([](phone_wall_target_t t) {
+        if (t == PHONE_WALL_LOCK) {
+            wall_refresh();
+        }
+    });
+    phone_wallpaper_start();
 }
 
 extern "C" void phone_lock_on_power_key(void)

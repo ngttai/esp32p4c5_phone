@@ -14,6 +14,8 @@
 #include "phone_power.h"
 #include "phone_storage.h"
 #include "phone_lock.h"
+#include "phone_wallpaper.h"
+#include "phone_clock.h"
 #include "phone_volume.h"
 #include "phone_monitor.h"
 #include "phone_sdlog.h"
@@ -46,6 +48,9 @@ using namespace esp_brookesia::gui;
 using namespace esp_brookesia::systems::phone;
 
 constexpr bool EXAMPLE_SHOW_MEM_INFO = false;
+
+/* The launcher screen, whose background is the home wallpaper */
+static lv_obj_t *s_home_screen;
 
 /* Log levels of library TAGs, all in one place. Lines a library prints for every normal step
  * (each HLS segment, each codec open) bury the phone's own lines on the serial port and in the copy on the card. */
@@ -124,6 +129,8 @@ extern "C" void app_main(void)
     }
     ESP_ERROR_CHECK(err);
     phone_locale_init();
+    /* SNTP / manual time / 12-24 h (SNTP itself starts when a link gets an IP) */
+    phone_clock_init();
     /* Settings > Debug: copy of the log on the memory card, from here on (kept in PSRAM until the card is mounted) */
     phone_sdlog_init();
     /* where the previous run crashed or hung (RTC memory), into that log */
@@ -243,7 +250,17 @@ extern "C" void app_main(void)
         phone_cell_start();
         /* microSD card in the background (never formatted) */
         phone_storage_start();
-        /* Dim / lock screen / screen off on inactivity and on the power key */
+        /* Home wallpaper: the chosen picture (480x800, phone_wallpaper) replaces the stylesheet one once it is
+         * ready, and again whenever it changes; called with the LVGL lock held */
+        s_home_screen = phone->getDisplay().getMainScreenObject();
+        phone_wallpaper_on_change([](phone_wall_target_t t) {
+            const lv_image_dsc_t *img = t == PHONE_WALL_HOME ? phone_wallpaper_image(PHONE_WALL_HOME) : nullptr;
+            if (img && s_home_screen) {
+                lv_obj_set_style_bg_image_src(s_home_screen, img, 0);
+                lv_obj_invalidate(s_home_screen);
+            }
+        });
+        /* Dim / lock screen / screen off on inactivity and on the power key (starts phone_wallpaper too) */
         phone_lock_start();
         /* BOOT / IO0 as volume up / down */
         phone_volume_start();
@@ -303,6 +320,16 @@ extern "C" void app_main(void)
             time(&now);
             localtime_r(&now, &timeinfo);
 
+            /* 12/24 h (Settings > Date & time): the bar redraws the hour only when it changes, so a new format
+             * is drawn by passing another hour first */
+            static int s_12h = -1;
+            const int h12 = phone_clock_is_12h() ? 1 : 0;
+            if (h12 != s_12h) {
+                s_12h = h12;
+                phone->getDisplay().getStatusBar()->setClockFormat(
+                    h12 ? systems::phone::StatusBar::ClockFormat::FORMAT_12H : systems::phone::StatusBar::ClockFormat::FORMAT_24H);
+                phone->getDisplay().getStatusBar()->setClock((timeinfo.tm_hour + 1) % 24, timeinfo.tm_min);
+            }
             ESP_UTILS_CHECK_FALSE_EXIT(
                 phone->getDisplay().getStatusBar()->setClock(timeinfo.tm_hour, timeinfo.tm_min),
                 "Refresh status bar failed"

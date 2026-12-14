@@ -2,6 +2,7 @@
 #include <cstdlib>
 #include <ctime>
 #include "nvs.h"
+#include "phone_clock_fmt.h"
 
 namespace {
 
@@ -49,8 +50,7 @@ void save_u8(const char *key, uint8_t v)
 
 void apply_tz()
 {
-    setenv("TZ", ZONES[s_tz].posix, 1);
-    tzset();
+    phone_locale_apply_posix(ZONES[s_tz].posix);
 }
 
 } // namespace
@@ -67,6 +67,24 @@ extern "C" void phone_locale_init(void)
     }
     s_lang = lang == PHONE_LANG_EN ? PHONE_LANG_EN : PHONE_LANG_VI;
     s_tz = tz < ZONE_COUNT ? tz : ZONE_DEFAULT;
+    apply_tz();
+}
+
+extern "C" void phone_locale_apply_posix(const char *posix)
+{
+    setenv("TZ", posix, 1);
+    tzset();
+}
+
+extern "C" void phone_tz_apply_offset(int offset_s)
+{
+    char posix[24];
+    phone_clock_posix_from_offset(offset_s, posix, sizeof(posix));
+    phone_locale_apply_posix(posix);
+}
+
+extern "C" void phone_tz_apply_manual(void)
+{
     apply_tz();
 }
 

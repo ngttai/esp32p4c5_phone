@@ -6,9 +6,10 @@ What the phone does, app by app. Screenshots and the build steps are in the [REA
 - **Settings app** (Vietnamese / English):
   - Wi-Fi: scan, connect, up to 5 saved networks with auto-reconnect (the last used network first), forget. The Wi-Fi switch is kept across restarts.
   - Mobile network (4G): 4G and mobile data switches, status, operator, signal, data state and address, data used (kept across restarts, with a reset), APN and address given by the network, SIM (ICCID, IMSI) and module. A hint explains a problem (no SIM, PIN, network refusal, no data). See [4G (mobile data)](4g.md).
-  - Display: brightness, screen timeout.
+  - Display & brightness: brightness, wallpaper, screen timeout. Wallpaper: home and lock screen pictures, each a built-in one or a photo from `DCIM/` on the card (a grid of thumbnails), and a switch to blur the lock screen picture. Applied at once and kept across restarts; the scaled pictures are cached in `appdata/settings/` so the next start does not decode them again.
   - Sound: volume and mute.
-  - Language, time zone (SNTP once Wi-Fi or 4G is up).
+  - Language.
+  - Date & time: automatic time (SNTP once Wi-Fi or 4G is up) or a date and time set by hand, "Sync now", automatic time zone (from the 4G network, NITZ; without a SIM, from Open-Meteo for the Weather location) or a zone from the list, and the 12/24-hour format used by every clock on screen. The board has no RTC: a time set by hand is lost when the power is cut.
   - Software update ("Cập nhật phần mềm"): the running version, a check of the stable channel (or beta, a switch; also checked automatically once a day), the notes of the new version, a download to the card with a progress bar and resume, and "Install", which restarts into the updater. Also "Restore previous version" (the version before the last install, kept on the card) and a "Do not offer this version" record. A release marked "cable only" shows a notice and the link of the 16 MB image instead of an install button. See [Software update (OTA)](#software-update-ota) below.
   - Power: power off and restart.
   - About: device (chip, RAM, PSRAM and flash size, MAC), software versions (app, ESP-IDF, ESP32-C5 firmware, ESP-Hosted, LVGL, Brookesia), detected hardware, microSD size, battery and charger.

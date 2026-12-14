@@ -20,6 +20,12 @@ int phone_tz_count(void);
 const char *phone_tz_label(int idx);
 int phone_tz_get(void);
 void phone_tz_set(int idx);
+/** Apply a POSIX TZ string now (not saved). */
+void phone_locale_apply_posix(const char *posix);
+/** Apply a fixed UTC offset in seconds, east positive (automatic zone; not saved). */
+void phone_tz_apply_offset(int offset_s);
+/** Apply the zone chosen in the list again (automatic zone turned off). */
+void phone_tz_apply_manual(void);
 
 /** Navigation (NVS key "nav_mode", applied at boot): true = the three-key navigation bar (swipe up shows it, default),
  * false = gestures (swipe from the left / right edge: back; quick swipe up: home; swipe up and hold: recents). */

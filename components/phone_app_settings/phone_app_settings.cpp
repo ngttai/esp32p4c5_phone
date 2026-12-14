@@ -44,6 +44,13 @@
 #include "esp_flash.h"
 #include "esp_psram.h"
 #include "phone_lock.h"
+#include "phone_wall_picker.h"
+#include "phone_clock.h"
+#include "phone_clock_fmt.h"
+#include "phone_wallpaper.h"
+
+/* "def:0" before its picture is built (wallpaper page previews) */
+LV_IMAGE_DECLARE(esp_brookesia_image_middle_wallpaper_dark_480_480);
 #include "phone_app_settings.hpp"
 
 #define APP_NAME "Cài đặt"
@@ -72,6 +79,10 @@ enum Page {
     PAGE_CELLULAR,
     PAGE_NAV,
     PAGE_UPDATE,
+    PAGE_WALL,
+    PAGE_WALL_PICK,
+    PAGE_DATETIME,
+    PAGE_SETTIME,
     PAGE_COUNT,
 };
 
@@ -280,8 +291,16 @@ void secrets_hide();
 void ensure_page(int page);
 void upd_page_enter();
 
+void wall_refresh();
+void dt_refresh();
+void settime_load();
+void disp_wall_refresh();
+
 void show_page(int page)
 {
+    if (page != PAGE_WALL_PICK) {
+        phone_wall_picker_close();     // its thumbnails are freed as soon as it is left
+    }
     ensure_page(page);
     for (int i = 0; i < PAGE_COUNT; i++) {
         if (s_pages[i]) {
@@ -303,6 +322,18 @@ void show_page(int page)
     s_cur_page = page;
     if (page == PAGE_UPDATE) {
         upd_page_enter();
+    }
+    if (page == PAGE_WALL) {
+        wall_refresh();
+    }
+    if (page == PAGE_DATETIME) {
+        dt_refresh();
+    }
+    if (page == PAGE_DISPLAY) {
+        disp_wall_refresh();
+    }
+    if (page == PAGE_SETTIME) {
+        settime_load();
     }
     secrets_hide();
     phone_cell_set_detail(page == PAGE_CELLULAR);
@@ -421,6 +452,7 @@ const char kIconInfo[] = "@info";
 const char kIconGlobe[] = "@globe";
 const char kIconBug[] = "@bug";
 const char kIconChart[] = "@chart";
+const char kIconClock[] = "@clock";
 
 lv_obj_t *glyph_part(lv_obj_t *parent, int x, int y, int w, int h, int radius, int border, bool fill)
 {
@@ -477,6 +509,14 @@ void draw_chart_glyph(lv_obj_t *tile)
     glyph_part(tile, 28, 19, 7, 17, 2, 0, true);
 }
 
+/* A clock face, hands at twelve and three */
+void draw_clock_glyph(lv_obj_t *tile)
+{
+    glyph_part(tile, 7, 7, 30, 30, LV_RADIUS_CIRCLE, 3, false);
+    glyph_part(tile, 21, 12, 3, 11, 1, 0, true);
+    glyph_part(tile, 21, 21, 9, 3, 1, 0, true);
+}
+
 /* Moves the label of a grouped row next to a colored icon tile on the left */
 void add_tile(lv_obj_t *row, const char *symbol, uint32_t tile_color)
 {
@@ -504,6 +544,8 @@ void add_tile(lv_obj_t *row, const char *symbol, uint32_t tile_color)
         draw_bug_glyph(tile, tile_color);
     } else if (strcmp(symbol, kIconChart) == 0) {
         draw_chart_glyph(tile);
+    } else if (strcmp(symbol, kIconClock) == 0) {
+        draw_clock_glyph(tile);
     } else {
         lv_obj_t *ic = lv_label_create(tile);
         lv_label_set_text(ic, symbol);
@@ -2344,6 +2386,8 @@ void on_timer(lv_timer_t *t)
             lv_slider_set_value(s_bri_slider, bri, LV_ANIM_OFF);
             lv_label_set_text_fmt(s_bri_val, "%d%%", bri);
         }
+    } else if (s_cur_page == PAGE_DATETIME) {
+        dt_refresh();
     } else if (s_cur_page == PAGE_SPEED) {
         speed_refresh();
     } else if (s_cur_page == PAGE_MEM) {
@@ -2497,12 +2541,417 @@ void on_tz_pick(lv_event_t *e)
     tz_update_checks();
 }
 
+/* ---------------- Date & time (phone_clock) ---------------- */
+
+lv_obj_t *s_dt_auto_sw;
+lv_obj_t *s_dt_tz_auto_sw;
+lv_obj_t *s_dt_24h_sw;
+lv_obj_t *s_dt_rows[3];         // date, time, time zone: dimmed and not clickable while automatic
+lv_obj_t *s_dt_vals[3];
+lv_obj_t *s_dt_status;
+bool s_dt_no_net;               // the last "Sync now" found no network
+
+enum { DT_DATE, DT_TIME, DT_TZ };
+
+void set_text_if(lv_obj_t *l, const char *text)
+{
+    if (l && strcmp(lv_label_get_text(l), text) != 0) {
+        lv_label_set_text(l, text);
+    }
+}
+
+void dt_row_enable(lv_obj_t *row, bool on)
+{
+    if (!row) {
+        return;
+    }
+    lv_obj_set_style_opa(row, on ? LV_OPA_COVER : LV_OPA_40, 0);
+    if (on) {
+        lv_obj_add_flag(row, LV_OBJ_FLAG_CLICKABLE);
+    } else {
+        lv_obj_remove_flag(row, LV_OBJ_FLAG_CLICKABLE);
+    }
+}
+
+void date_text(const struct tm *tm, char *buf, size_t len)
+{
+    static const char *const MON[] = {"Jan", "Feb", "Mar", "Apr", "May", "Jun",
+                                      "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"};
+    if (phone_lang_get() == PHONE_LANG_EN) {
+        snprintf(buf, len, "%d %s %d", tm->tm_mday, MON[tm->tm_mon % 12], tm->tm_year + 1900);
+    } else {
+        snprintf(buf, len, "%02d/%02d/%d", tm->tm_mday, tm->tm_mon + 1, tm->tm_year + 1900);
+    }
+}
+
+void dt_refresh()
+{
+    if (!s_root || !s_pages[PAGE_DATETIME]) {
+        return;
+    }
+    const bool aut = phone_clock_auto();
+    const bool tz_aut = phone_clock_tz_auto();
+    dt_row_enable(s_dt_rows[DT_DATE], !aut);
+    dt_row_enable(s_dt_rows[DT_TIME], !aut);
+    dt_row_enable(s_dt_rows[DT_TZ], !tz_aut);
+    const time_t now = time(nullptr);
+    struct tm tm;
+    localtime_r(&now, &tm);
+    char buf[96], v[64];
+    date_text(&tm, v, sizeof(v));
+    snprintf(buf, sizeof(buf), "%s  " LV_SYMBOL_RIGHT, v);
+    set_text_if(s_dt_vals[DT_DATE], buf);
+    phone_clock_hhmm(&tm, v, sizeof(v));
+    snprintf(buf, sizeof(buf), "%s  " LV_SYMBOL_RIGHT, v);
+    set_text_if(s_dt_vals[DT_TIME], buf);
+    if (tz_aut) {
+        phone_clock_tz_label(v, sizeof(v));
+    } else {
+        strlcpy(v, phone_tz_label(phone_tz_get()), sizeof(v));
+    }
+    snprintf(buf, sizeof(buf), "%s  " LV_SYMBOL_RIGHT, v);
+    set_text_if(s_dt_vals[DT_TZ], buf);
+    if (phone_clock_syncing()) {
+        strlcpy(buf, T("Đang đồng bộ…", "Syncing…"), sizeof(buf));
+    } else if (s_dt_no_net) {
+        strlcpy(buf, T("Chưa có mạng", "No network"), sizeof(buf));
+    } else if (const time_t at = phone_clock_last_sync()) {
+        struct tm st;
+        localtime_r(&at, &st);
+        phone_clock_hhmm(&st, v, sizeof(v));
+        snprintf(buf, sizeof(buf), "%s %s", T("Đã đồng bộ lúc", "Synced at"), v);
+    } else {
+        strlcpy(buf, T("Chưa đồng bộ", "Not synced yet"), sizeof(buf));
+    }
+    set_text_if(s_dt_status, buf);
+}
+
+lv_obj_t *dt_nav_row(lv_obj_t *card, const char *text, int page, int idx)
+{
+    lv_obj_t *row = grouped_row(card, text, on_open_page, reinterpret_cast<void *>(static_cast<intptr_t>(page)));
+    lv_obj_t *v = lv_label_create(row);
+    lv_obj_set_style_text_color(v, lv_color_hex(COLOR_SUB), 0);
+    lv_label_set_text(v, "");
+    s_dt_rows[idx] = row;
+    s_dt_vals[idx] = v;
+    return row;
+}
+
+void build_datetime_page(lv_obj_t *root)
+{
+    lv_obj_t *p = make_page(root, T("Ngày và giờ", "Date & time"), PAGE_DATETIME);
+    lv_obj_t *g = make_card(p);
+    s_dt_auto_sw = switch_row(g, T("Giờ tự động", "Automatic time"), phone_clock_auto(), [](lv_event_t *e) {
+        phone_clock_set_auto(lv_obj_has_state(static_cast<lv_obj_t *>(lv_event_get_target(e)), LV_STATE_CHECKED));
+        s_dt_no_net = false;
+        dt_refresh();
+    });
+    dt_nav_row(g, T("Ngày", "Date"), PAGE_SETTIME, DT_DATE);
+    dt_nav_row(g, T("Giờ", "Time"), PAGE_SETTIME, DT_TIME);
+    group_end(g);
+
+    g = make_card(p);
+    s_dt_tz_auto_sw = switch_row(g, T("Múi giờ tự động", "Automatic time zone"), phone_clock_tz_auto(), [](lv_event_t *e) {
+        phone_clock_set_tz_auto(lv_obj_has_state(static_cast<lv_obj_t *>(lv_event_get_target(e)), LV_STATE_CHECKED));
+        dt_refresh();
+    });
+    dt_nav_row(g, T("Múi giờ", "Time zone"), PAGE_TZ, DT_TZ);
+    group_end(g);
+
+    g = make_card(p);
+    s_dt_24h_sw = switch_row(g, T("Định dạng 24 giờ", "24-hour format"), !phone_clock_is_12h(), [](lv_event_t *e) {
+        phone_clock_set_12h(!lv_obj_has_state(static_cast<lv_obj_t *>(lv_event_get_target(e)), LV_STATE_CHECKED));
+        dt_refresh();
+    });
+    group_end(g);
+
+    lv_obj_t *btn = make_menu_btn(p, T("Đồng bộ giờ", "Sync now"), COLOR_ROW, COLOR_TEXT, [](lv_event_t *) {
+        s_dt_no_net = !phone_clock_sync_now();
+        dt_refresh();
+    });
+    lv_obj_set_style_margin_top(btn, 8, 0);
+    s_dt_status = make_text(p, "", COLOR_SUB);
+    lv_obj_set_style_text_align(s_dt_status, LV_TEXT_ALIGN_CENTER, 0);
+    dt_refresh();
+}
+
+/* Set date and time: day, month, year, hour, minute (+ AM/PM in 12-hour format) */
+constexpr int YEAR_FIRST = 2025;
+constexpr int YEAR_LAST = 2099;
+lv_obj_t *s_st_roll[6];         // day, month, year, hour, minute, AM/PM
+enum { ST_DAY, ST_MON, ST_YEAR, ST_HOUR, ST_MIN, ST_AMPM };
+
+int days_in(int y, int m)
+{
+    int d = 31;
+    while (d > 28 && !phone_clock_valid_date(y, m, d)) {
+        d--;
+    }
+    return d;
+}
+
+/* the day roller holds 31 days: a day past the end of the month moves back to its last day */
+void settime_clamp()
+{
+    const int y = YEAR_FIRST + static_cast<int>(lv_roller_get_selected(s_st_roll[ST_YEAR]));
+    const int m = 1 + static_cast<int>(lv_roller_get_selected(s_st_roll[ST_MON]));
+    const int last = days_in(y, m);
+    if (static_cast<int>(lv_roller_get_selected(s_st_roll[ST_DAY])) + 1 > last) {
+        lv_roller_set_selected(s_st_roll[ST_DAY], last - 1, LV_ANIM_ON);
+    }
+}
+
+lv_obj_t *make_roller(lv_obj_t *parent, const char *opts, int width)
+{
+    lv_obj_t *r = lv_roller_create(parent);
+    lv_roller_set_options(r, opts, LV_ROLLER_MODE_NORMAL);
+    lv_roller_set_visible_row_count(r, 3);
+    lv_obj_set_width(r, width);
+    lv_obj_set_style_text_font(r, phone_font_by_size(24), 0);
+    lv_obj_set_style_text_font(r, phone_font_by_size(24), LV_PART_SELECTED);
+    lv_obj_set_style_bg_color(r, lv_color_hex(COLOR_ROW), 0);
+    lv_obj_set_style_bg_opa(r, LV_OPA_COVER, 0);
+    lv_obj_set_style_border_width(r, 0, 0);
+    lv_obj_set_style_radius(r, 14, 0);
+    lv_obj_set_style_text_color(r, lv_color_hex(COLOR_SUB), 0);
+    lv_obj_set_style_text_align(r, LV_TEXT_ALIGN_CENTER, 0);
+    lv_obj_set_style_bg_color(r, lv_color_hex(COLOR_ACCENT), LV_PART_SELECTED);
+    lv_obj_set_style_bg_opa(r, LV_OPA_COVER, LV_PART_SELECTED);
+    lv_obj_set_style_text_color(r, lv_color_hex(COLOR_TEXT), LV_PART_SELECTED);
+    return r;
+}
+
+lv_obj_t *roller_line(lv_obj_t *parent)
+{
+    lv_obj_t *line = lv_obj_create(parent);
+    lv_obj_remove_style_all(line);
+    lv_obj_set_size(line, LV_PCT(100), LV_SIZE_CONTENT);
+    lv_obj_set_flex_flow(line, LV_FLEX_FLOW_ROW);
+    lv_obj_set_flex_align(line, LV_FLEX_ALIGN_CENTER, LV_FLEX_ALIGN_CENTER, LV_FLEX_ALIGN_CENTER);
+    lv_obj_set_style_pad_column(line, 10, 0);
+    lv_obj_remove_flag(line, LV_OBJ_FLAG_SCROLLABLE);
+    return line;
+}
+
+/* "01\n02\n..." from first to last */
+void number_opts(char *buf, size_t len, int first, int last, bool two_digits)
+{
+    size_t n = 0;
+    for (int v = first; v <= last && n + 6 < len; v++) {
+        n += snprintf(buf + n, len - n, two_digits ? "%02d%s" : "%d%s", v, v < last ? "\n" : "");
+    }
+}
+
+void build_settime_page(lv_obj_t *root)
+{
+    lv_obj_t *p = make_page(root, T("Đặt ngày và giờ", "Set date & time"), PAGE_SETTIME);
+    static char opts[480];
+    make_caption(p, T("Ngày", "Date"));
+    lv_obj_t *line = roller_line(p);
+    number_opts(opts, sizeof(opts), 1, 31, true);
+    s_st_roll[ST_DAY] = make_roller(line, opts, 96);
+    number_opts(opts, sizeof(opts), 1, 12, true);
+    s_st_roll[ST_MON] = make_roller(line, opts, 96);
+    number_opts(opts, sizeof(opts), YEAR_FIRST, YEAR_LAST, false);
+    s_st_roll[ST_YEAR] = make_roller(line, opts, 128);
+    for (int i : {ST_MON, ST_YEAR}) {
+        lv_obj_add_event_cb(s_st_roll[i], [](lv_event_t *) { settime_clamp(); }, LV_EVENT_VALUE_CHANGED, nullptr);
+    }
+    lv_obj_add_event_cb(s_st_roll[ST_DAY], [](lv_event_t *) { settime_clamp(); }, LV_EVENT_VALUE_CHANGED, nullptr);
+
+    make_caption(p, T("Giờ", "Time"));
+    line = roller_line(p);
+    const bool h12 = phone_clock_is_12h();
+    number_opts(opts, sizeof(opts), h12 ? 1 : 0, h12 ? 12 : 23, !h12);
+    s_st_roll[ST_HOUR] = make_roller(line, opts, 96);
+    number_opts(opts, sizeof(opts), 0, 59, true);
+    s_st_roll[ST_MIN] = make_roller(line, opts, 96);
+    s_st_roll[ST_AMPM] = h12 ? make_roller(line, "AM\nPM", 96) : nullptr;
+
+    lv_obj_t *btn = make_menu_btn(p, T("Lưu", "Save"), COLOR_ACCENT, COLOR_TEXT, [](lv_event_t *) {
+        settime_clamp();
+        const int d = 1 + static_cast<int>(lv_roller_get_selected(s_st_roll[ST_DAY]));
+        const int m = 1 + static_cast<int>(lv_roller_get_selected(s_st_roll[ST_MON]));
+        const int y = YEAR_FIRST + static_cast<int>(lv_roller_get_selected(s_st_roll[ST_YEAR]));
+        int h = static_cast<int>(lv_roller_get_selected(s_st_roll[ST_HOUR]));
+        if (s_st_roll[ST_AMPM]) {
+            h = (h + 1) % 12 + (lv_roller_get_selected(s_st_roll[ST_AMPM]) ? 12 : 0);    // 12 AM = 0, 12 PM = 12
+        }
+        const int mi = static_cast<int>(lv_roller_get_selected(s_st_roll[ST_MIN]));
+        phone_clock_set_manual(y, m, d, h, mi);
+        show_page(PAGE_DATETIME);
+    });
+    lv_obj_set_style_margin_top(btn, 16, 0);
+}
+
+/* the rollers show the time now each time the page opens */
+void settime_load()
+{
+    if (!s_st_roll[ST_DAY]) {
+        return;
+    }
+    const time_t now = time(nullptr);
+    struct tm tm;
+    localtime_r(&now, &tm);
+    int y = tm.tm_year + 1900;
+    y = y < YEAR_FIRST ? YEAR_FIRST : y > YEAR_LAST ? YEAR_LAST : y;
+    lv_roller_set_selected(s_st_roll[ST_YEAR], y - YEAR_FIRST, LV_ANIM_OFF);
+    lv_roller_set_selected(s_st_roll[ST_MON], tm.tm_mon, LV_ANIM_OFF);
+    lv_roller_set_selected(s_st_roll[ST_DAY], tm.tm_mday - 1, LV_ANIM_OFF);
+    if (s_st_roll[ST_AMPM]) {
+        bool pm = false;
+        const int h = phone_clock_to_12h(tm.tm_hour, &pm);
+        lv_roller_set_selected(s_st_roll[ST_HOUR], h - 1, LV_ANIM_OFF);
+        lv_roller_set_selected(s_st_roll[ST_AMPM], pm ? 1 : 0, LV_ANIM_OFF);
+    } else {
+        lv_roller_set_selected(s_st_roll[ST_HOUR], tm.tm_hour, LV_ANIM_OFF);
+    }
+    lv_roller_set_selected(s_st_roll[ST_MIN], tm.tm_min, LV_ANIM_OFF);
+}
+
+/* ---------------- Wallpaper (phone_wallpaper, picker in phone_wall_picker) ---------------- */
+
+lv_obj_t *s_disp_wall_val;      // "Wallpaper" row on the Display page: the home picture in use
+lv_obj_t *s_wall_prev[2];       // previews of the home and lock pictures
+lv_obj_t *s_wall_name[2];
+lv_obj_t *s_wall_blur;
+
+void wall_src_label(phone_wall_target_t t, char *buf, size_t len)
+{
+    char src[PHONE_WALL_SRC_MAX];
+    phone_wallpaper_get(t, src, sizeof(src));
+    const int d = phone_wall_default_index(src);
+    if (t == PHONE_WALL_LOCK && !src[0]) {
+        strlcpy(buf, T("Giống màn chính", "Same as home"), len);
+    } else if (d >= 0) {
+        snprintf(buf, len, "%s %d", T("Mặc định", "Built-in"), d + 1);
+    } else {
+        strlcpy(buf, src, len);
+    }
+    if (phone_wallpaper_missing(t)) {
+        strlcat(buf, T(" (ảnh không còn)", " (picture gone)"), len);
+    }
+}
+
+/* LVGL context: previews, names and the blur switch as they are now */
+void disp_wall_refresh()
+{
+    if (!s_root || !s_disp_wall_val) {
+        return;
+    }
+    char name[80], buf[96];
+    wall_src_label(PHONE_WALL_HOME, name, sizeof(name));
+    if (strlen(name) > 18) {
+        strlcpy(name + 15, "...", sizeof(name) - 15);     /* a long DCIM file name stays clear of the row title */
+    }
+    snprintf(buf, sizeof(buf), "%s  " LV_SYMBOL_RIGHT, name);
+    lv_label_set_text(s_disp_wall_val, buf);
+}
+
+void wall_refresh()
+{
+    if (!s_root || !s_pages[PAGE_WALL]) {
+        return;
+    }
+    for (int t = 0; t < 2; t++) {
+        const lv_image_dsc_t *img = phone_wallpaper_image(static_cast<phone_wall_target_t>(t));
+        lv_image_set_src(s_wall_prev[t], img ? img : &esp_brookesia_image_middle_wallpaper_dark_480_480);
+        lv_obj_invalidate(s_wall_prev[t]);
+        char name[PHONE_WALL_SRC_MAX + 32];
+        wall_src_label(static_cast<phone_wall_target_t>(t), name, sizeof(name));
+        lv_label_set_text(s_wall_name[t], name);
+    }
+    if (phone_wallpaper_blur()) {
+        lv_obj_add_state(s_wall_blur, LV_STATE_CHECKED);
+    } else {
+        lv_obj_remove_state(s_wall_blur, LV_STATE_CHECKED);
+    }
+}
+
+void wall_applied()
+{
+    show_page(PAGE_WALL);
+}
+
+void on_wall_preview(lv_event_t *e)
+{
+    const auto t = static_cast<phone_wall_target_t>(reinterpret_cast<intptr_t>(lv_event_get_user_data(e)));
+    ensure_page(PAGE_WALL_PICK);
+    lv_label_set_text(lv_obj_get_child(s_pages[PAGE_WALL_PICK], 0),
+                      t == PHONE_WALL_HOME ? T("Ảnh màn chính", "Home picture") : T("Ảnh màn khóa", "Lock picture"));
+    show_page(PAGE_WALL_PICK);
+    phone_wall_picker_open(s_pages[PAGE_WALL_PICK], t, wall_applied);
+}
+
+lv_obj_t *wall_preview(lv_obj_t *parent, phone_wall_target_t t, const char *caption)
+{
+    lv_obj_t *col = lv_obj_create(parent);
+    lv_obj_remove_style_all(col);
+    lv_obj_set_size(col, 190, LV_SIZE_CONTENT);
+    lv_obj_set_flex_flow(col, LV_FLEX_FLOW_COLUMN);
+    lv_obj_set_flex_align(col, LV_FLEX_ALIGN_START, LV_FLEX_ALIGN_CENTER, LV_FLEX_ALIGN_CENTER);
+    lv_obj_set_style_pad_row(col, 6, 0);
+    lv_obj_add_flag(col, LV_OBJ_FLAG_CLICKABLE);
+    lv_obj_remove_flag(col, LV_OBJ_FLAG_SCROLLABLE);
+    lv_obj_add_event_cb(col, on_wall_preview, LV_EVENT_CLICKED, reinterpret_cast<void *>(static_cast<intptr_t>(t)));
+    lv_obj_t *im = lv_image_create(col);
+    lv_obj_set_size(im, 150, 250);        // 480x800 at 5/16
+    lv_image_set_inner_align(im, LV_IMAGE_ALIGN_COVER);
+    lv_obj_set_style_radius(im, 14, 0);
+    lv_obj_set_style_clip_corner(im, true, 0);
+    lv_obj_set_style_border_width(im, 2, 0);
+    lv_obj_set_style_border_color(im, lv_color_hex(0x3A434D), 0);
+    lv_obj_set_style_border_color(im, lv_color_hex(COLOR_ACCENT), LV_STATE_PRESSED);
+    lv_obj_add_flag(im, LV_OBJ_FLAG_EVENT_BUBBLE);
+    s_wall_prev[t] = im;
+    lv_obj_t *l = lv_label_create(col);
+    lv_label_set_text(l, caption);
+    lv_obj_set_style_text_color(l, lv_color_hex(COLOR_TEXT), 0);
+    lv_obj_t *n = lv_label_create(col);
+    lv_obj_set_width(n, LV_PCT(100));
+    lv_label_set_long_mode(n, LV_LABEL_LONG_MODE_DOTS);
+    lv_obj_set_style_text_align(n, LV_TEXT_ALIGN_CENTER, 0);
+    lv_obj_set_style_text_font(n, phone_font_by_size(16), 0);
+    lv_obj_set_style_text_color(n, lv_color_hex(COLOR_SUB), 0);
+    s_wall_name[t] = n;
+    return col;
+}
+
+void build_wall_page(lv_obj_t *root)
+{
+    lv_obj_t *p = make_page(root, T("Hình nền", "Wallpaper"), PAGE_WALL);
+    lv_obj_t *card = make_card(p);
+    lv_obj_set_flex_flow(card, LV_FLEX_FLOW_ROW);
+    lv_obj_set_flex_align(card, LV_FLEX_ALIGN_SPACE_EVENLY, LV_FLEX_ALIGN_START, LV_FLEX_ALIGN_START);
+    lv_obj_set_style_pad_ver(card, 16, 0);
+    wall_preview(card, PHONE_WALL_HOME, T("Màn chính", "Home screen"));
+    wall_preview(card, PHONE_WALL_LOCK, T("Màn khóa", "Lock screen"));
+    lv_obj_t *hint = make_text(p, T("Chạm vào một ảnh để đổi.", "Tap a picture to change it."), COLOR_SUB);
+    lv_obj_set_style_text_font(hint, phone_font_by_size(16), 0);
+    lv_obj_set_style_pad_left(hint, 12, 0);
+    lv_obj_t *g = make_card(p);
+    lv_obj_set_style_margin_top(g, 8, 0);
+    s_wall_blur = switch_row(g, T("Làm mờ màn khóa", "Blur the lock screen"), phone_wallpaper_blur(), [](lv_event_t *e) {
+        phone_wallpaper_set_blur(lv_obj_has_state(static_cast<lv_obj_t *>(lv_event_get_target(e)), LV_STATE_CHECKED));
+    });
+    group_end(g);
+    /* a picture built in the background (choice, blur) shows here when it is ready; once for the app's life */
+    static bool s_watching;
+    if (!s_watching) {
+        s_watching = true;
+        phone_wallpaper_on_change([](phone_wall_target_t) {
+            wall_refresh();
+        });
+    }
+}
+
 /* Pages that are seldom opened are built the first time they are shown: they took ~190 ms of the
  * ~240 ms that opening Settings spent building widgets (perf 2026-12-01) */
 bool is_lazy(int page)
 {
     return page == PAGE_PASS || page == PAGE_TZ || page == PAGE_SPEED || page == PAGE_CELL || page == PAGE_CELLULAR ||
-           page == PAGE_MEM || page == PAGE_ABOUT || page == PAGE_UPDATE;
+           page == PAGE_MEM || page == PAGE_ABOUT || page == PAGE_UPDATE || page == PAGE_WALL || page == PAGE_WALL_PICK ||
+           page == PAGE_DATETIME || page == PAGE_SETTIME;
 }
 
 void ensure_page(int page)
@@ -2561,6 +3010,18 @@ void ensure_page(int page)
     }
     case PAGE_SPEED:
         build_speed_page(root);
+        break;
+    case PAGE_WALL:
+        build_wall_page(root);
+        break;
+    case PAGE_WALL_PICK:
+        make_page(root, "", PAGE_WALL_PICK);    /* title set when opened; filled by phone_wall_picker */
+        break;
+    case PAGE_DATETIME:
+        build_datetime_page(root);
+        break;
+    case PAGE_SETTIME:
+        build_settime_page(root);
         break;
     case PAGE_CELL:
         build_cell_page(root);
@@ -2652,6 +3113,11 @@ void build_ui()
     s_guard = nullptr;
     memset(s_lang_check, 0, sizeof(s_lang_check));
     memset(s_tz_check, 0, sizeof(s_tz_check));
+    memset(s_dt_rows, 0, sizeof(s_dt_rows));
+    s_disp_wall_val = nullptr;
+    memset(s_dt_vals, 0, sizeof(s_dt_vals));
+    memset(s_st_roll, 0, sizeof(s_st_roll));
+    s_dt_auto_sw = s_dt_tz_auto_sw = s_dt_24h_sw = s_dt_status = nullptr;
     memset(s_speed_check, 0, sizeof(s_speed_check));
     s_speed_text = nullptr;
     s_mem_text = nullptr;
@@ -2686,13 +3152,13 @@ void build_ui()
     group_end(g);
 
     g = make_group(main_page, T("Thiết bị", "Device"));
-    group_row(g, LV_SYMBOL_IMAGE, 0xF2994A, T("Màn hình", "Display"), nullptr, PAGE_DISPLAY);
+    group_row(g, LV_SYMBOL_IMAGE, 0xF2994A, T("Màn hình và độ sáng", "Display & brightness"), nullptr, PAGE_DISPLAY);
     group_row(g, LV_SYMBOL_AUDIO, 0xEB5757, T("Âm thanh", "Sound"), nullptr, PAGE_SOUND);
     group_end(g);
 
     g = make_group(main_page, T("Hệ thống", "System"));
     group_row(g, kIconGlobe, 0x9B51E0, T("Ngôn ngữ", "Language"), phone_lang_get() == PHONE_LANG_VI ? "Tiếng Việt" : "English", PAGE_LANG);
-    group_row(g, LV_SYMBOL_GPS, 0x2D9CDB, T("Múi giờ", "Time zone"), nullptr, PAGE_TZ);
+    group_row(g, kIconClock, 0x2D9CDB, T("Ngày và giờ", "Date & time"), nullptr, PAGE_DATETIME);
     group_row(g, LV_SYMBOL_POWER, 0xE5484D, T("Nguồn", "Power"), nullptr, PAGE_POWER);
     s_nav_val = group_row(g, LV_SYMBOL_HOME, 0x2F80ED, T("Điều hướng", "Navigation"), nav_mode_name(), PAGE_NAV);
     group_end(g);
@@ -2791,8 +3257,18 @@ void build_ui()
         lv_obj_add_flag(s_wifi_body, LV_OBJ_FLAG_HIDDEN);
     }
 
-    s_bri_slider = build_slider_card(root, T("Màn hình", "Display"), T("Độ sáng", "Brightness"), PAGE_DISPLAY, 5,
-                      phone_pref_get("bri", 100), ICONS_BRIGHTNESS, on_brightness, on_brightness_done, &s_bri_val);
+    s_bri_slider = build_slider_card(root, T("Màn hình và độ sáng", "Display & brightness"), T("Độ sáng", "Brightness"),
+                      PAGE_DISPLAY, 5, phone_pref_get("bri", 100), ICONS_BRIGHTNESS, on_brightness, on_brightness_done,
+                      &s_bri_val);
+    /* wallpaper: a row here, its page one level down (as on a phone) */
+    lv_obj_t *wg = make_card(s_pages[PAGE_DISPLAY]);
+    lv_obj_set_style_margin_top(wg, 8, 0);
+    lv_obj_t *wrow = grouped_row(wg, T("Hình nền", "Wallpaper"), on_open_page, reinterpret_cast<void *>(static_cast<intptr_t>(PAGE_WALL)));
+    s_disp_wall_val = lv_label_create(wrow);
+    lv_obj_set_style_text_color(s_disp_wall_val, lv_color_hex(COLOR_SUB), 0);
+    lv_label_set_text(s_disp_wall_val, "");
+    group_end(wg);
+    disp_wall_refresh();
     lv_obj_t *to = make_group(s_pages[PAGE_DISPLAY], T("Tự tắt màn hình", "Screen timeout"));
     for (int i = 0; i < phone_lock_timeout_count(); i++) {
         lv_obj_t *row = grouped_row(to, phone_lock_timeout_label(i), on_timeout_pick, reinterpret_cast<void *>(static_cast<intptr_t>(i)));
@@ -2930,6 +3406,7 @@ bool PhoneSettings::pause()
 bool PhoneSettings::close()
 {
     close_confirm();
+    phone_wall_picker_close();
     phone_cell_set_detail(false);
     s_root = nullptr;           /* the core deletes the screen: no page is built on it any more */
     s_guard = nullptr;
@@ -2940,6 +3417,12 @@ bool PhoneSettings::back()
 {
     if (s_cur_page == PAGE_PASS) {
         show_page(PAGE_WIFI);
+    } else if (s_cur_page == PAGE_WALL_PICK) {
+        show_page(PAGE_WALL);
+    } else if (s_cur_page == PAGE_WALL) {
+        show_page(PAGE_DISPLAY);
+    } else if (s_cur_page == PAGE_TZ || s_cur_page == PAGE_SETTIME) {
+        show_page(PAGE_DATETIME);
     } else if (s_cur_page != PAGE_MAIN) {
         show_page(PAGE_MAIN);
     } else {

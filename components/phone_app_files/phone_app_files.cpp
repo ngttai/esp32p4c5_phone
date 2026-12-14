@@ -16,6 +16,7 @@
 #include <strings.h>
 #include <sys/stat.h>
 #include <unistd.h>
+#include "phone_clock.h"
 #include <vector>
 #include "phone_paths.h"
 #include "esp_log.h"
@@ -710,7 +711,8 @@ void open_sheet(int index)
     if (stat(full_path(e.name).c_str(), &st) == 0) {
         struct tm tm;
         localtime_r(&st.st_mtime, &tm);
-        strftime(when, sizeof(when), "%d/%m/%Y %H:%M", &tm);
+        const size_t n = strftime(when, sizeof(when), "%d/%m/%Y ", &tm);
+        phone_clock_hhmm(&tm, when + n, sizeof(when) - n);
     }
     if (e.is_dir) {
         lv_label_set_text_fmt(s_sheet_info, "%s\n%s\n%s", e.name.c_str(), T("Thư mục", "Folder"), when);

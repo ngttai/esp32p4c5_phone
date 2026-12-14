@@ -7,7 +7,7 @@ component manager). It was the `examples/phone` of that repository until v0.1.0 
 ## What it does
 
 - **Phone shell**: launcher, status bar, quick settings, lock screen, boot splash, keys or gesture navigation, Vietnamese / English.
-- **Settings**: Wi-Fi (saved networks, auto-reconnect), 4G, display, sound, language, time zone, power, About, and debug pages (system monitor, network, memory and card speed).
+- **Settings**: Wi-Fi (saved networks, auto-reconnect), 4G, display & brightness (with the wallpaper), sound, language, date & time (automatic or by hand, automatic time zone, 12/24 h), power, About, and debug pages (system monitor, network, memory and card speed).
 - **Apps**: Level, Camera, Gallery, Weather, Music, Radio, Recorder, LED RGB, Video, Files (and USB drive), Second screen, USB camera, AI Assistant, Calculator, 2048.
 - **Connectivity**: Wi-Fi through the ESP32-C5 (ESP-Hosted) and 4G through the ML307C module, with Wi-Fi first.
 - **microSD**: mounted at `/sdcard` at boot, never formatted.

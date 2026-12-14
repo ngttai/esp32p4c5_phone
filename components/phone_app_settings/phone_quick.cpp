@@ -1,4 +1,5 @@
 #include "phone_quick.h"
+#include "phone_clock.h"
 #include <ctime>
 #include <vector>
 #include "bsp/esp-bsp.h"
@@ -122,7 +123,9 @@ void refresh(lv_timer_t *)
     time_t now = time(nullptr);
     struct tm tm;
     localtime_r(&now, &tm);
-    lv_label_set_text_fmt(s_time, "%02d:%02d", tm.tm_hour, tm.tm_min);
+    char hhmm[12];
+    phone_clock_hhmm(&tm, hhmm, sizeof(hhmm));
+    lv_label_set_text(s_time, hhmm);
     if (phone_lang_get() == PHONE_LANG_VI) {
         static const char *days[] = {"CN", "Th 2", "Th 3", "Th 4", "Th 5", "Th 6", "Th 7"};
         lv_label_set_text_fmt(s_date, "%s, %d/%d", days[tm.tm_wday], tm.tm_mday, tm.tm_mon + 1);

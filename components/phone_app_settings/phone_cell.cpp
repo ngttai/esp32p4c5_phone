@@ -1,4 +1,6 @@
 #include "phone_cell.h"
+#include "phone_clock.h"
+#include "phone_clock_fmt.h"
 #include "phone_redact.h"
 #include <atomic>
 #include <cstdio>
@@ -298,6 +300,8 @@ void dtr_awake(bool awake)
 }
 
 /* +MLPMENTER: 2 / +MLPMEXIT: 2 (AT+MLPMCFG="sleepind",2): counted here, logged by the phone_cell task */
+std::atomic<bool> s_nitz_new{false};   // +CTZE seen by on_urc, passed on by the phone_cell task
+std::atomic<int> s_nitz_off{0};
 esp_err_t on_urc(uint8_t *data, size_t len)
 {
     const char *p = reinterpret_cast<const char *>(data);
@@ -310,6 +314,20 @@ esp_err_t on_urc(uint8_t *data, size_t len)
             s_sleep_since = now;
             if (s_first_sleep_us == 0) {
                 s_first_sleep_us = now;
+            }
+            seen = true;
+        } else if (left >= 5 && (memcmp(q, "+CTZE", 5) == 0 || memcmp(q, "+CTZV", 5) == 0)) {
+            char line[64];
+            size_t n = 0;
+            while (n < left && n < sizeof(line) - 1 && q[n] != '\r' && q[n] != '\n') {
+                n++;
+            }
+            memcpy(line, q, n);
+            line[n] = '\0';
+            int off;
+            if (phone_clock_parse_nitz(line, &off)) {
+                s_nitz_off = off;
+                s_nitz_new = true;
             }
             seen = true;
         } else if (left >= 9 && memcmp(q, "+MLPMEXIT", 9) == 0) {
@@ -530,6 +548,9 @@ void read_identity()
         strlcpy(id.imei, v, sizeof(id.imei));
     }
     at("AT+COPS=3,2", resp, sizeof(resp));      /* operator as MCC-MNC: the text form comes back garbled */
+    /* time zone of the network (NITZ): "+CTZE: \"+28\",0,\"yyyy/MM/dd,hh:mm:ss\"" on registration; the module keeps CTZU */
+    at("AT+CTZU=1", resp, sizeof(resp));
+    at("AT+CTZR=2", resp, sizeof(resp));
     xSemaphoreTake(s_lock, portMAX_DELAY);
     memcpy(s_info.model, id.model, sizeof(id.model));
     memcpy(s_info.firmware, id.firmware, sizeof(id.firmware));
@@ -668,6 +689,20 @@ void poll_network()
         bars = dbm >= -90 ? 4 : dbm >= -100 ? 3 : dbm >= -110 ? 2 : 1;
     }
     char mccmnc[8] = "", act[8] = "", apn[64] = "", ip[40] = "";
+    /* zone of the network: the +CTZE report, else AT+CCLK? once registered and then daily (year 70 = not set) */
+    if (s_nitz_new.exchange(false)) {
+        phone_clock_tz_from_network(s_nitz_off);
+    } else if (registered) {
+        static int64_t cclk_at;
+        const int64_t now = esp_timer_get_time();
+        if (!cclk_at || now - cclk_at > 24LL * 3600 * 1000000) {
+            cclk_at = now;
+            int off;
+            if (at("AT+CCLK?", resp, sizeof(resp)) && !strstr(resp, "\"70/") && phone_clock_parse_nitz(resp, &off)) {
+                phone_clock_tz_from_network(off);
+            }
+        }
+    }
     if (registered) {
         if (at("AT+COPS?", resp, sizeof(resp), 5000) && field(resp, "+COPS:", line, sizeof(line))) {
             item(line, 2, mccmnc, sizeof(mccmnc));

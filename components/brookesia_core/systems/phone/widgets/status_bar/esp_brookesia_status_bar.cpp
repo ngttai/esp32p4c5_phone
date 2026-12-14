@@ -699,7 +699,8 @@ bool StatusBar::setClock(int hour, int minute, bool is_pm) const
                 hour = 12;
             }
         }
-        lv_label_set_text_fmt(_clock_hour_label.get(), "%02d", hour);
+        /* 12-hour: "1:05 PM", no leading zero (phone Settings > Date & time) */
+        lv_label_set_text_fmt(_clock_hour_label.get(), _clock_format == ClockFormat::FORMAT_12H ? "%d" : "%02d", hour);
     }
     if (_clock_min != minute) {
         _clock_min = minute;

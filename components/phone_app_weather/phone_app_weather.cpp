@@ -24,6 +24,7 @@
 #include "cJSON.h"
 #include "esp_app_desc.h"
 #include "esp_crt_bundle.h"
+#include "phone_clock.h"
 #include "esp_heap_caps.h"
 #include "esp_http_client.h"
 #include "esp_event.h"
@@ -1208,7 +1209,9 @@ void aqi_fill()
         }
         struct tm tm;
         localtime_r(&s_aqi.fetched, &tm);
-        lv_label_set_text_fmt(s_aqi_sub, "PM2.5 %s · PM10 %s µg/m³ · %02d:%02d", pm25, pm10, tm.tm_hour, tm.tm_min);
+        char hhmm[12];
+        phone_clock_hhmm(&tm, hhmm, sizeof(hhmm));
+        lv_label_set_text_fmt(s_aqi_sub, "PM2.5 %s · PM10 %s µg/m³ · %s", pm25, pm10, hhmm);
     } else if (s_aqi_failed) {
         lv_label_set_text(s_aqi_val, DASH);
         lv_label_set_text(s_aqi_sub, T("Không tải được, chạm để thử lại", "Could not load, touch to retry"));
@@ -1606,8 +1609,8 @@ void show_weather()
 
     struct tm tm;
     localtime_r(&wx.fetched, &tm);
-    char full[48], hhmm[8];
-    snprintf(hhmm, sizeof(hhmm), "%02d:%02d", tm.tm_hour, tm.tm_min);
+    char full[48], hhmm[12];
+    phone_clock_hhmm(&tm, hhmm, sizeof(hhmm));
     snprintf(full, sizeof(full), "%s %s", T("Cập nhật", "Updated"), hhmm);
     set_status(full, hhmm);
 }

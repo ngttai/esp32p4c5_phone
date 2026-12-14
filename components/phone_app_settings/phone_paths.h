@@ -27,6 +27,7 @@
 #define PHONE_SD_RADIO_STATIONS     PHONE_SD_APPDATA "/radio/stations.json"
 #define PHONE_SD_MUSIC_FAVORITES    PHONE_SD_APPDATA "/music/favorites.txt"
 #define PHONE_SD_ASSISTANT_EMOTE    PHONE_SD_APPDATA "/assistant/emote"
+#define PHONE_SD_SETTINGS           PHONE_SD_APPDATA "/settings"    /* wall_home.bin, wall_lock.bin (phone_wallpaper) */
 
 /* system */
 #define PHONE_SD_SYSTEM             PHONE_SD_ROOT "/system"
