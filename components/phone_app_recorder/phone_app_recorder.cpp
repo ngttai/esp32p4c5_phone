@@ -180,6 +180,7 @@ lv_obj_t *s_play_icon;                  // ▶ or ⏸ in the middle button
 lv_obj_t *s_play_msg;                   // "The speaker is in use"
 lv_obj_t *s_play_del;
 lv_obj_t *s_play_del_label;
+lv_timer_t *s_timer;                    // the UI timer (on_timer), made once in run()
 lv_timer_t *s_play_del_timer;           // disarms the delete button
 bool s_play_del_armed;
 uint32_t s_play_pending;                // where ▶ starts the player when it does not run (0 after the end)
@@ -336,17 +337,19 @@ void rec_task(void *)
     }
     uint32_t last_header = xTaskGetTickCount();
     bool was_paused = false;
+    bool pause_flush = false;       /* set when a pause starts: flush, header and fsync once even though nothing grows */
     int64_t free_left = card_free();
     while (error == REC_OK && !s_rec_stop) {
         /* the buffer is written once the next chunk would not fit; the header follows every few seconds */
-        if (WRITE_SIZE - fill < chunk_bytes) {
+        if (WRITE_SIZE - fill < chunk_bytes || pause_flush) {
             if (fwrite(buf, 1, fill, f) != fill) {
                 error = REC_ERR_WRITE;
                 break;
             }
             free_left -= fill;
             fill = 0;
-            if (pdTICKS_TO_MS(xTaskGetTickCount() - last_header) >= HEADER_EVERY_MS) {
+            if (pause_flush || pdTICKS_TO_MS(xTaskGetTickCount() - last_header) >= HEADER_EVERY_MS) {
+                pause_flush = false;
                 last_header = xTaskGetTickCount();
                 wav_header(header, bytes, rate, channels);
                 fseek(f, 0, SEEK_SET);
@@ -364,6 +367,7 @@ void rec_task(void *)
         const bool paused = s_rec_paused;
         if (paused != was_paused) {
             was_paused = paused;
+            pause_flush = paused;
             const phone_led_pattern_t solid = {PHONE_LED_SOLID, 0xFF0000, 0, 0};
             const phone_led_pattern_t blink = {PHONE_LED_BLINK, 0xFF0000, 2000, 120};
             phone_led_request(HOLD_NAME, PHONE_LED_ALERT, paused ? &solid : &blink);
@@ -491,19 +495,21 @@ void play_task(void *)
 }
 
 /* Wait for a task to end after asking it to (the recorder writes the header, the player closes the codec) */
-void wait_until_false(std::atomic<bool> &running)
+void wait_until_false(std::atomic<bool> &running, int tries = 300)
 {
-    for (int i = 0; i < 300 && running; i++) {
+    for (int i = 0; i < tries && running; i++) {
         vTaskDelay(pdMS_TO_TICKS(10));
     }
 }
 
-void stop_playback()
+/* true when the player task is gone; it can block ~3 s on the speaker, so wait longer than that */
+bool stop_playback()
 {
     if (s_playing) {
         s_play_stop = true;
-        wait_until_false(s_playing);
+        wait_until_false(s_playing, 400);
     }
+    return !s_playing;
 }
 
 void stop_recording()
@@ -831,6 +837,7 @@ void on_record(lv_event_t *)
         s_recording = false;
         return;
     }
+    s_was_recording = true;     /* the timer sees the end even of a recording that fails at once */
     show_screen(Screen::Rec);
 }
 
@@ -1112,6 +1119,10 @@ void forget_ui()
     s_rec_strip = s_strip_label = s_gear = nullptr;
     s_list = s_empty = s_sheet = nullptr;
     s_rec_format = s_rec_paused_label = s_rec_pause_icon = s_rec_resume_dot = s_rec_pause_cap = nullptr;
+    if (s_timer) {
+        lv_timer_delete(s_timer);
+        s_timer = nullptr;
+    }
     if (s_play_del_timer) {
         lv_timer_delete(s_play_del_timer);
         s_play_del_timer = nullptr;
@@ -1423,7 +1434,10 @@ void on_play_delete(lv_event_t *)
         return;
     }
     disarm_play_delete();
-    stop_playback();            /* the player closes the file first */
+    if (!stop_playback()) {     /* the player closes the file first; it is still alive, so the file stays */
+        lv_label_set_text(s_play_msg, T("Chưa xóa được, thử lại", "Could not delete yet, try again"));
+        return;
+    }
     if (unlink(s_play_path) == 0) {
         ESP_LOGI(TAG, "deleted %s", s_play_path);
     } else {
@@ -1467,7 +1481,9 @@ void fill_player()
 /* The Play screen of row i, playing from the start */
 void open_player(int i)
 {
-    stop_playback();
+    if (!stop_playback()) {     /* the old player is still alive: its file and format must not change under it */
+        return;
+    }
     strlcpy(s_play_path, path_of(s_entries[i].name).c_str(), sizeof(s_play_path));
     s_play_index = i;
     s_play_total = s_entries[i].bytes;
@@ -1689,7 +1705,9 @@ bool PhoneRecorder::run()
         fill_player();                    /* the file playing, from what the player was given */
     }
     show_screen(s_recording ? Screen::Rec : s_playing ? Screen::Play : Screen::List);
-    lv_timer_create(on_timer, 50, nullptr);
+    if (!s_timer) {
+        s_timer = lv_timer_create(on_timer, 50, nullptr);
+    }
     return true;
 }
 
