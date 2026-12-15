@@ -646,13 +646,18 @@ bool usb_start()
         err = tinyusb_msc_new_storage_blockdev(&st, &s_msc_storage);
     }
     if (err == ESP_OK) {
-        tinyusb_config_t cfg = TINYUSB_DEFAULT_CONFIG();
+        /* tinyusb_driver_install() keeps a pointer to cfg for its task and waits for that task with
+         * ulTaskNotifyTake(): a notification already pending on this (LVGL) task ends the wait early, the task then
+         * read a cfg gone with this stack frame and crashed. Static cfg, and no stale notification */
+        static tinyusb_config_t cfg;
+        cfg = TINYUSB_DEFAULT_CONFIG();
         cfg.descriptor.device = &MSC_DEVICE;
         cfg.descriptor.qualifier = &MSC_QUALIFIER;
         cfg.descriptor.string = MSC_STRINGS;
         cfg.descriptor.string_count = sizeof(MSC_STRINGS) / sizeof(MSC_STRINGS[0]);
         cfg.descriptor.full_speed_config = MSC_CONFIG_FS;
         cfg.descriptor.high_speed_config = MSC_CONFIG_HS;
+        ulTaskNotifyValueClear(nullptr, UINT32_MAX);
         err = tinyusb_driver_install(&cfg);
     }
     if (err != ESP_OK) {

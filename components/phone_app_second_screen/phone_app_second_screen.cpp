@@ -511,13 +511,16 @@ bool start_screen()
     lv_obj_center(x);
 
     snprintf(s_vendor_str, sizeof(s_vendor_str), "esp32p4udisp0_R%dx%d_Ejpg%d", s_host_w, s_host_h, JPEG_QUALITY);
-    tinyusb_config_t cfg = TINYUSB_DEFAULT_CONFIG();
+    /* static, and no stale notification: see the same call in phone_app_files.cpp */
+    static tinyusb_config_t cfg;
+    cfg = TINYUSB_DEFAULT_CONFIG();
     cfg.descriptor.device = &DEVICE_DESC;
     cfg.descriptor.qualifier = &QUALIFIER_DESC;
     cfg.descriptor.string = s_strings;
     cfg.descriptor.string_count = sizeof(s_strings) / sizeof(s_strings[0]);
     cfg.descriptor.full_speed_config = CONFIG_DESC_FS;
     cfg.descriptor.high_speed_config = CONFIG_DESC_HS;
+    ulTaskNotifyValueClear(nullptr, UINT32_MAX);
     const esp_err_t err = tinyusb_driver_install(&cfg);
     if (err != ESP_OK) {
         ESP_LOGE(TAG, "tinyusb_driver_install: %s", esp_err_to_name(err));
