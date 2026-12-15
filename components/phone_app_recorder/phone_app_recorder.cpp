@@ -53,8 +53,9 @@ constexpr const char *TAG = "ph.recorder";
 constexpr const char *HOLD_NAME = "Recorder";
 constexpr const char *REC_DIR = PHONE_SD_RECORDINGS;
 
-/* Settings (NVS, applied to the next recording): channels "rec_ch" (0 mono: both microphones mixed, 1 stereo:
- * MIC1 left, MIC2 right), sample rate "rec_rate" (index in RATES), microphone gain "rec_gain" (index in GAINS) */
+/* Settings (NVS, applied to the next recording): channels "rec_ch" (0 mono, 1 stereo: MIC1 left, MIC2 right),
+ * the microphone of a mono recording "rec_mic" (MonoMic), sample rate "rec_rate" (index in RATES), microphone
+ * gain "rec_gain" (index in GAINS) */
 constexpr int RATES[] = {16000, 32000, 48000};
 constexpr float GAINS[] = {24.0f, 30.0f, 36.0f};
 constexpr int CHUNKS_PER_SEC = 20;                  // 50 ms: one bar of the wave
@@ -111,6 +112,16 @@ int s_play_ch;
 int pref_channels()
 {
     return phone_pref_get("rec_ch", 0) == 1 ? 2 : 1;
+}
+
+/* The microphone of a mono recording: one of the two, or their mean (the default) */
+enum MonoMic { MONO_MIC1, MONO_MIC2, MONO_MEAN };
+constexpr const char *MONO_MIC_NAMES[] = {"Mic 1", "Mic 2", "Mic 1+2"};
+
+int pref_mono_mic()
+{
+    const int v = phone_pref_get("rec_mic", MONO_MEAN);
+    return v >= MONO_MIC1 && v <= MONO_MEAN ? v : MONO_MEAN;
 }
 
 int pref_rate()
@@ -299,6 +310,7 @@ void rec_task(void *)
     /* the settings as they are now: a change applies to the next recording */
     const int rate = pref_rate();
     const int channels = pref_channels();
+    const int mono_mic = pref_mono_mic();
     const int chunk = rate / CHUNKS_PER_SEC;
     const size_t chunk_bytes = static_cast<size_t>(chunk) * channels * 2;
     s_rec_byte_rate = static_cast<uint32_t>(rate) * channels * 2;
@@ -374,7 +386,7 @@ void rec_task(void *)
             phone_led_request(HOLD_NAME, PHONE_LED_ALERT, paused ? &solid : &blink);
         }
         if (!paused) {
-            /* mono: the mean of the two microphones; stereo: MIC1 left, MIC2 right */
+            /* mono: one microphone or the mean of both (rec_mic); stereo: MIC1 left, MIC2 right */
             auto *out = reinterpret_cast<int16_t *>(buf + fill);
             int peak = 0;
             for (int i = 0; i < chunk; i++) {
@@ -383,10 +395,12 @@ void rec_task(void *)
                 if (channels == 2) {
                     out[i * 2] = static_cast<int16_t>(m1);
                     out[i * 2 + 1] = static_cast<int16_t>(m2);
+                    peak = std::max(peak, std::max(std::abs(m1), std::abs(m2)));
                 } else {
-                    out[i] = static_cast<int16_t>((m1 + m2) / 2);
+                    const int mono = mono_mic == MONO_MIC1 ? m1 : mono_mic == MONO_MIC2 ? m2 : (m1 + m2) / 2;
+                    out[i] = static_cast<int16_t>(mono);
+                    peak = std::max(peak, std::abs(mono));
                 }
-                peak = std::max(peak, std::abs((m1 + m2) / 2));
             }
             put_level(peak);
             fill += chunk_bytes;
@@ -830,8 +844,12 @@ void on_record(lv_event_t *)
     s_rec_paused = false;
     s_rec_bytes = 0;
     s_rec_error = REC_OK;
-    snprintf(s_rec_format_text, sizeof(s_rec_format_text), "%g kHz · %s", pref_rate() / 1000.0,
-             pref_channels() == 2 ? "Stereo" : "Mono");
+    if (pref_channels() == 2) {
+        snprintf(s_rec_format_text, sizeof(s_rec_format_text), "%g kHz · Stereo", pref_rate() / 1000.0);
+    } else {
+        snprintf(s_rec_format_text, sizeof(s_rec_format_text), "%g kHz · Mono · %s", pref_rate() / 1000.0,
+                 MONO_MIC_NAMES[pref_mono_mic()]);
+    }
     clear_peaks();
     s_recording = true;
     if (xTaskCreatePinnedToCore(rec_task, "rec_mic", 4096, nullptr, 6, nullptr, 1) != pdPASS) {
