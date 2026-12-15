@@ -976,17 +976,27 @@ struct Option {
 
 const Option OPTIONS[] = {
     {"rec_ch", 0, "Kênh", "Channels", {"Mono", "Stereo", nullptr}, 2},
+    {"rec_mic", MONO_MEAN, "Micro", "Microphone", {MONO_MIC_NAMES[0], MONO_MIC_NAMES[1], MONO_MIC_NAMES[2]}, 3},
     {"rec_rate", 0, "Chất lượng", "Quality", {"16 kHz", "32 kHz", "48 kHz"}, 3},
     {"rec_gain", 1, "Độ nhạy micro", "Microphone gain", {nullptr, nullptr, nullptr}, 3},
 };
 constexpr int OPTION_COUNT = sizeof(OPTIONS) / sizeof(OPTIONS[0]);
+constexpr int OPT_MIC = 1;                  // rows with a note under them
+constexpr int OPT_RATE = 2;
+constexpr uint32_t COLOR_PICK = 0x2F80ED;   // the chosen cell
+constexpr int SHEET_RADIUS = 26;
+constexpr uint32_t SHEET_ANIM_MS = 200;
 
-lv_obj_t *s_sheet;
+lv_obj_t *s_sheet;                          // the shade over the app; its child the card at the bottom
+lv_obj_t *s_sheet_card;
+lv_obj_t *s_opt_rows[OPTION_COUNT];         // the segmented control of each setting
 lv_obj_t *s_opt_btns[OPTION_COUNT][3];
+lv_obj_t *s_mic_note;
+lv_obj_t *s_rate_note;
 
 const char *option_name(int o, int v)
 {
-    if (o == 2) {
+    if (strcmp(OPTIONS[o].key, "rec_gain") == 0) {
         static const char *const vi[] = {"Thấp", "Vừa", "Cao"};
         static const char *const en[] = {"Low", "Medium", "High"};
         return T(vi[v], en[v]);
@@ -994,25 +1004,92 @@ const char *option_name(int o, int v)
     return OPTIONS[o].names[v];
 }
 
+/* The chosen cells, the microphone row (off in stereo) and the notes, from the settings as stored */
 void show_options()
 {
+    const bool stereo = pref_channels() == 2;
     for (int o = 0; o < OPTION_COUNT; o++) {
-        const int cur = phone_pref_get(OPTIONS[o].key, OPTIONS[o].def);
+        const int cur = o == OPT_MIC ? pref_mono_mic() : phone_pref_get(OPTIONS[o].key, OPTIONS[o].def);
         for (int v = 0; v < OPTIONS[o].count; v++) {
-            lv_obj_set_style_bg_color(s_opt_btns[o][v], lv_color_hex(v == cur ? 0x2F80ED : COLOR_ROW_ON), 0);
+            lv_obj_set_style_bg_opa(s_opt_btns[o][v], v == cur ? LV_OPA_COVER : LV_OPA_TRANSP, 0);
         }
     }
+    for (int v = 0; v < OPTIONS[OPT_MIC].count; v++) {
+        if (stereo) {
+            lv_obj_add_state(s_opt_btns[OPT_MIC][v], LV_STATE_DISABLED);
+        } else {
+            lv_obj_remove_state(s_opt_btns[OPT_MIC][v], LV_STATE_DISABLED);
+        }
+    }
+    lv_obj_set_style_opa(s_opt_rows[OPT_MIC], stereo ? LV_OPA_40 : LV_OPA_COVER, 0);
+    lv_label_set_text(s_mic_note, stereo ? T("Stereo dùng cả hai mic: Mic 1 trái, Mic 2 phải",
+                                             "Stereo uses both: Mic 1 left, Mic 2 right")
+                                         : T("Mic 1+2: trung bình hai mic", "Mic 1+2: the mean of both"));
+    const double mb = pref_rate() * pref_channels() * 2 * 60 / 1e6;
+    char t[48];
+    snprintf(t, sizeof(t), T("~ %.1f MB mỗi phút", "~ %.1f MB per minute"), mb);
+    lv_label_set_text(s_rate_note, t);
 }
 
 void on_option(lv_event_t *e)
 {
     const int code = static_cast<int>(reinterpret_cast<intptr_t>(lv_event_get_user_data(e)));
     const int o = code / 16, v = code % 16;
+    if (o == OPT_MIC && pref_channels() == 2) {
+        return;
+    }
     phone_pref_set(OPTIONS[o].key, v);
     show_options();
     if (!s_recording) {
         show_idle_state();      /* the time left depends on the format */
     }
+}
+
+void sheet_anim(void *obj, int32_t v)
+{
+    lv_obj_set_style_translate_y(static_cast<lv_obj_t *>(obj), v, 0);
+}
+
+/* Opens the sheet: the card slides up from the bottom edge */
+void open_sheet()
+{
+    show_options();
+    lv_obj_remove_flag(s_sheet, LV_OBJ_FLAG_HIDDEN);
+    lv_obj_move_foreground(s_sheet);
+    lv_anim_delete(s_sheet_card, sheet_anim);
+    lv_obj_update_layout(s_sheet);
+    const int32_t h = lv_obj_get_height(s_sheet_card);
+    lv_obj_set_style_translate_y(s_sheet_card, h, 0);       /* off screen until the animation */
+    lv_anim_t a;
+    lv_anim_init(&a);
+    lv_anim_set_var(&a, s_sheet_card);
+    lv_anim_set_exec_cb(&a, sheet_anim);
+    lv_anim_set_values(&a, h, 0);
+    lv_anim_set_duration(&a, SHEET_ANIM_MS);
+    lv_anim_set_path_cb(&a, lv_anim_path_ease_out);
+    lv_anim_start(&a);
+}
+
+void close_sheet()
+{
+    lv_anim_delete(s_sheet_card, sheet_anim);
+    lv_obj_set_style_translate_y(s_sheet_card, 0, 0);
+    lv_obj_add_flag(s_sheet, LV_OBJ_FLAG_HIDDEN);
+}
+
+bool sheet_open()
+{
+    return s_sheet && !lv_obj_has_flag(s_sheet, LV_OBJ_FLAG_HIDDEN);
+}
+
+lv_obj_t *sheet_label(lv_obj_t *parent, int size, uint32_t color)
+{
+    lv_obj_t *l = lv_label_create(parent);
+    lv_obj_set_width(l, LV_PCT(100));
+    lv_label_set_long_mode(l, LV_LABEL_LONG_MODE_WRAP);
+    lv_obj_set_style_text_font(l, phone_font_by_size(size), 0);
+    lv_obj_set_style_text_color(l, lv_color_hex(color), 0);
+    return l;
 }
 
 /* The settings sheet over the app (child of root) and its gear in the title row of the list (header) */
@@ -1025,64 +1102,76 @@ void build_sheet(lv_obj_t *root, lv_obj_t *header)
     lv_obj_set_size(s_sheet, LV_PCT(100), LV_PCT(100));
     lv_obj_set_style_bg_opa(s_sheet, LV_OPA_60, 0);
     lv_obj_set_style_bg_color(s_sheet, lv_color_hex(0x000000), 0);
-    lv_obj_set_style_pad_hor(s_sheet, 16, 0);
     lv_obj_remove_flag(s_sheet, LV_OBJ_FLAG_SCROLLABLE);
     lv_obj_add_event_cb(s_sheet, [](lv_event_t *e) {
         if (lv_event_get_target_obj(e) == s_sheet) {
-            lv_obj_add_flag(s_sheet, LV_OBJ_FLAG_HIDDEN);
+            close_sheet();
         }
     }, LV_EVENT_CLICKED, nullptr);
 
-    lv_obj_t *card = lv_obj_create(s_sheet);
-    lv_obj_remove_style_all(card);
-    lv_obj_set_size(card, LV_PCT(100), LV_SIZE_CONTENT);
-    lv_obj_align(card, LV_ALIGN_TOP_MID, 0, 86);
-    lv_obj_set_style_bg_opa(card, LV_OPA_COVER, 0);
-    lv_obj_set_style_bg_color(card, lv_color_hex(COLOR_CARD), 0);
-    lv_obj_set_style_radius(card, 18, 0);
-    lv_obj_set_style_pad_all(card, 18, 0);
-    lv_obj_set_style_pad_row(card, 12, 0);
-    lv_obj_set_flex_flow(card, LV_FLEX_FLOW_COLUMN);
-    lv_obj_add_flag(card, LV_OBJ_FLAG_CLICKABLE);       /* a tap on the card does not close the sheet */
-    lv_obj_remove_flag(card, LV_OBJ_FLAG_SCROLLABLE);
+    /* the card on the bottom edge: rounded on top only (its lower corners are below the screen) */
+    s_sheet_card = lv_obj_create(s_sheet);
+    lv_obj_remove_style_all(s_sheet_card);
+    lv_obj_set_size(s_sheet_card, LV_PCT(100), LV_SIZE_CONTENT);
+    lv_obj_align(s_sheet_card, LV_ALIGN_BOTTOM_MID, 0, SHEET_RADIUS);
+    lv_obj_set_style_bg_opa(s_sheet_card, LV_OPA_COVER, 0);
+    lv_obj_set_style_bg_color(s_sheet_card, lv_color_hex(COLOR_CARD), 0);
+    lv_obj_set_style_radius(s_sheet_card, SHEET_RADIUS, 0);
+    lv_obj_set_style_pad_hor(s_sheet_card, 20, 0);
+    lv_obj_set_style_pad_top(s_sheet_card, 12, 0);
+    lv_obj_set_style_pad_bottom(s_sheet_card, SHEET_RADIUS + 48, 0);     /* above the navigation strip */
+    lv_obj_set_style_pad_row(s_sheet_card, 8, 0);
+    lv_obj_set_flex_flow(s_sheet_card, LV_FLEX_FLOW_COLUMN);
+    lv_obj_set_flex_align(s_sheet_card, LV_FLEX_ALIGN_START, LV_FLEX_ALIGN_CENTER, LV_FLEX_ALIGN_CENTER);
+    lv_obj_add_flag(s_sheet_card, LV_OBJ_FLAG_CLICKABLE);       /* a tap on the card does not close the sheet */
+    lv_obj_remove_flag(s_sheet_card, LV_OBJ_FLAG_SCROLLABLE);
 
-    lv_obj_t *title = lv_label_create(card);
+    lv_obj_t *grip = plain(s_sheet_card);
+    lv_obj_set_size(grip, 56, 6);
+    lv_obj_set_style_radius(grip, 3, 0);
+    lv_obj_set_style_bg_opa(grip, LV_OPA_COVER, 0);
+    lv_obj_set_style_bg_color(grip, lv_color_hex(0x4A5560), 0);
+
+    lv_obj_t *title = sheet_label(s_sheet_card, 24, COLOR_TEXT);
     lv_label_set_text(title, T("Cài đặt ghi âm", "Recording settings"));
-    lv_obj_set_style_text_font(title, phone_font_by_size(24), 0);
 
     for (int o = 0; o < OPTION_COUNT; o++) {
-        lv_obj_t *cap = lv_label_create(card);
+        lv_obj_t *cap = sheet_label(s_sheet_card, 18, COLOR_SUB);
+        lv_obj_set_style_pad_top(cap, 8, 0);
         lv_label_set_text(cap, T(OPTIONS[o].title_vi, OPTIONS[o].title_en));
-        lv_obj_set_style_text_color(cap, lv_color_hex(COLOR_SUB), 0);
-        lv_obj_set_style_text_font(cap, phone_font_by_size(18), 0);
-        lv_obj_t *row = lv_obj_create(card);
-        lv_obj_remove_style_all(row);
-        lv_obj_set_size(row, LV_PCT(100), 52);
+
+        /* the segmented control: the cells on one rounded strip, the chosen one filled */
+        lv_obj_t *row = plain(s_sheet_card);
+        lv_obj_set_size(row, LV_PCT(100), 58);
+        lv_obj_set_style_radius(row, 16, 0);
+        lv_obj_set_style_bg_opa(row, LV_OPA_COVER, 0);
+        lv_obj_set_style_bg_color(row, lv_color_hex(COLOR_ROW_ON), 0);
+        lv_obj_set_style_pad_all(row, 4, 0);
+        lv_obj_set_style_pad_column(row, 4, 0);
         lv_obj_set_flex_flow(row, LV_FLEX_FLOW_ROW);
-        lv_obj_set_style_pad_column(row, 8, 0);
-        lv_obj_remove_flag(row, LV_OBJ_FLAG_SCROLLABLE);
+        s_opt_rows[o] = row;
         for (int v = 0; v < OPTIONS[o].count; v++) {
             lv_obj_t *b = lv_button_create(row);
             lv_obj_remove_style_all(b);
             lv_obj_set_height(b, LV_PCT(100));
             lv_obj_set_flex_grow(b, 1);
             lv_obj_set_style_radius(b, 12, 0);
-            lv_obj_set_style_bg_opa(b, LV_OPA_COVER, 0);
+            lv_obj_set_style_bg_color(b, lv_color_hex(COLOR_PICK), 0);
+            lv_obj_set_style_opa(b, LV_OPA_80, LV_STATE_PRESSED);
             lv_obj_add_event_cb(b, on_option, LV_EVENT_CLICKED, reinterpret_cast<void *>(static_cast<intptr_t>(o * 16 + v)));
             lv_obj_t *l = lv_label_create(b);
             lv_label_set_text(l, option_name(o, v));
             lv_obj_set_style_text_font(l, phone_font_by_size(18), 0);
+            lv_obj_set_style_text_color(l, lv_color_hex(COLOR_TEXT), 0);
             lv_obj_center(l);
             s_opt_btns[o][v] = b;
         }
+        if (o == OPT_MIC) {
+            s_mic_note = sheet_label(s_sheet_card, 16, COLOR_SUB);
+        } else if (o == OPT_RATE) {
+            s_rate_note = sheet_label(s_sheet_card, 16, COLOR_SUB);
+        }
     }
-    lv_obj_t *note = lv_label_create(card);
-    lv_label_set_text(note, T("Áp dụng từ lần ghi sau. Stereo: micro 1 bên trái, micro 2 bên phải.",
-                              "Applies to the next recording. Stereo: microphone 1 left, microphone 2 right."));
-    lv_obj_set_width(note, LV_PCT(100));
-    lv_label_set_long_mode(note, LV_LABEL_LONG_MODE_WRAP);
-    lv_obj_set_style_text_color(note, lv_color_hex(COLOR_SUB), 0);
-    lv_obj_set_style_text_font(note, phone_font_by_size(16), 0);
     show_options();
 
     /* the gear, right of the title; not while recording */
@@ -1097,9 +1186,7 @@ void build_sheet(lv_obj_t *root, lv_obj_t *header)
         if (s_recording) {
             return;
         }
-        show_options();
-        lv_obj_remove_flag(s_sheet, LV_OBJ_FLAG_HIDDEN);
-        lv_obj_move_foreground(s_sheet);
+        open_sheet();
     }, LV_EVENT_CLICKED, nullptr);
     lv_obj_t *gl = lv_label_create(s_gear);
     lv_label_set_text(gl, LV_SYMBOL_SETTINGS);
@@ -1136,7 +1223,7 @@ void forget_ui()
     s_scr_list = s_scr_rec = s_scr_play = nullptr;
     s_time = s_state = s_wave = s_button = nullptr;
     s_rec_strip = s_strip_label = s_gear = nullptr;
-    s_list = s_empty = s_sheet = nullptr;
+    s_list = s_empty = s_sheet = s_sheet_card = s_mic_note = s_rate_note = nullptr;
     s_rec_format = s_rec_paused_label = s_rec_pause_icon = s_rec_resume_dot = s_rec_pause_cap = nullptr;
     if (s_timer) {
         lv_timer_delete(s_timer);
@@ -1734,8 +1821,8 @@ bool PhoneRecorder::run()
  * back; the list closes the app */
 bool PhoneRecorder::back()
 {
-    if (s_sheet && !lv_obj_has_flag(s_sheet, LV_OBJ_FLAG_HIDDEN)) {
-        lv_obj_add_flag(s_sheet, LV_OBJ_FLAG_HIDDEN);
+    if (sheet_open()) {
+        close_sheet();
         return true;
     }
     if (s_root && s_screen == Screen::Rec) {
