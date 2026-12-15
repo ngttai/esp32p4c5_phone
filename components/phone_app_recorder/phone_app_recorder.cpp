@@ -167,6 +167,7 @@ int s_shown_paused = -1;
 int s_list_full_h;                      // height of the list while the red strip is hidden
 constexpr int STRIP_H = 52;
 constexpr int SCREEN_ROW_GAP = 12;
+constexpr int BUTTON_BOTTOM = 16;               // record button above the screen's bottom padding
 std::vector<Entry> s_entries;
 std::vector<lv_obj_t *> s_subs;         // second line of each row
 int s_play_index = -1;                  // row playing (or paused)
@@ -1184,7 +1185,7 @@ void build_list(lv_obj_t *root)
     lv_obj_set_flex_grow(s_list, 1);
     lv_obj_set_flex_flow(s_list, LV_FLEX_FLOW_COLUMN);
     lv_obj_set_style_pad_row(s_list, 8, 0);
-    lv_obj_set_style_pad_bottom(s_list, BUTTON_D + 24, 0);     /* the last row scrolls clear of the record button */
+    lv_obj_set_style_pad_bottom(s_list, 4, 0);
     lv_obj_set_scroll_dir(s_list, LV_DIR_VER);
     /* a thin bar while scrolling, as in Settings, in a gap right of the rows */
     lv_obj_set_scrollbar_mode(s_list, LV_SCROLLBAR_MODE_ACTIVE);
@@ -1204,12 +1205,12 @@ void build_list(lv_obj_t *root)
     lv_obj_add_flag(s_empty, LV_OBJ_FLAG_HIDDEN);
     lv_obj_center(s_empty);
 
-    /* the record button floats over the list, above the navigation strip */
+    /* the record button sits under the list, above the navigation strip (the list stops above it) */
     s_button = lv_button_create(s_scr_list);
     lv_obj_remove_style_all(s_button);
     lv_obj_add_flag(s_button, LV_OBJ_FLAG_FLOATING);
     lv_obj_set_size(s_button, BUTTON_D, BUTTON_D);
-    lv_obj_align(s_button, LV_ALIGN_BOTTOM_MID, 0, -16);
+    lv_obj_align(s_button, LV_ALIGN_BOTTOM_MID, 0, -BUTTON_BOTTOM);
     lv_obj_set_style_radius(s_button, LV_RADIUS_CIRCLE, 0);
     lv_obj_set_style_bg_opa(s_button, LV_OPA_COVER, 0);
     lv_obj_set_style_bg_color(s_button, lv_color_hex(COLOR_REC), 0);
@@ -1219,12 +1220,12 @@ void build_list(lv_obj_t *root)
     lv_obj_set_style_shadow_color(s_button, lv_color_hex(0x000000), 0);
     lv_obj_add_event_cb(s_button, on_record, LV_EVENT_CLICKED, nullptr);
 
-    /* the list takes the height left above the navigation strip (a fixed height: it scrolls inside it) */
+    /* the list takes the height left above the record button (a fixed height: it scrolls inside it) */
     lv_obj_update_layout(s_scr_list);
     lv_area_t sc, lc;
     lv_obj_get_coords(s_scr_list, &sc);
     lv_obj_get_coords(s_list, &lc);
-    const int list_h = sc.y2 - lv_obj_get_style_pad_bottom(s_scr_list, LV_PART_MAIN) - lc.y1;
+    const int list_h = sc.y2 - lv_obj_get_style_pad_bottom(s_scr_list, LV_PART_MAIN) - lc.y1 - (BUTTON_D + BUTTON_BOTTOM + SCREEN_ROW_GAP);
     lv_obj_set_flex_grow(s_list, 0);
     s_list_full_h = std::max(list_h, 100 + STRIP_H + SCREEN_ROW_GAP);   /* the strip is hidden here */
     lv_obj_set_height(s_list, s_list_full_h);
