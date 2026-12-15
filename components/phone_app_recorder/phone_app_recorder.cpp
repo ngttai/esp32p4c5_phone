@@ -181,6 +181,10 @@ constexpr int SCREEN_ROW_GAP = 12;
 constexpr int BUTTON_BOTTOM = 16;               // record button above the screen's bottom padding
 std::vector<Entry> s_entries;
 std::vector<lv_obj_t *> s_subs;         // second line of each row
+std::vector<lv_obj_t *> s_rows;         // the rows of the list and their play icons (delete armed by a long press)
+std::vector<lv_obj_t *> s_icons;
+int s_row_del_armed = -1;               // row whose next tap deletes its file
+lv_timer_t *s_row_del_timer;            // disarms that row
 int s_play_index = -1;                  // row playing (or paused)
 /* the Play screen */
 lv_obj_t *s_play_title;
@@ -602,12 +606,81 @@ void fill_player();
 void show_play_view();
 void disarm_play_delete();
 
+void update_row(int i);
+
+/* A row back to its normal look; its delete is no longer armed */
+void disarm_row_delete()
+{
+    if (s_row_del_timer) {
+        lv_timer_delete(s_row_del_timer);
+        s_row_del_timer = nullptr;
+    }
+    const int i = s_row_del_armed;
+    s_row_del_armed = -1;
+    if (i < 0 || i >= static_cast<int>(s_rows.size())) {
+        return;
+    }
+    lv_obj_set_style_bg_color(s_rows[i], lv_color_hex(COLOR_CARD), 0);
+    lv_obj_set_style_bg_color(s_rows[i], lv_color_hex(COLOR_ROW_ON), LV_STATE_PRESSED);
+    lv_label_set_text(s_icons[i], LV_SYMBOL_PLAY);
+    lv_obj_set_style_text_color(s_icons[i], lv_color_hex(COLOR_SUB), 0);
+    lv_obj_set_style_text_color(s_subs[i], lv_color_hex(COLOR_SUB), 0);
+    update_row(i);
+}
+
+/* A long press arms the row: red (also while the finger is still down), "Tap again to delete"; the next tap on it
+ * deletes the file. The 3 s to disarm count from when the finger lifts (on_row_released). */
+void on_row_long(lv_event_t *e)
+{
+    const int i = static_cast<int>(reinterpret_cast<intptr_t>(lv_event_get_user_data(e)));
+    if (i < 0 || i >= static_cast<int>(s_rows.size()) || s_recording) {
+        return;
+    }
+    disarm_row_delete();
+    s_row_del_armed = i;
+    lv_obj_set_style_bg_color(s_rows[i], lv_color_hex(COLOR_DANGER), 0);
+    lv_obj_set_style_bg_color(s_rows[i], lv_color_hex(COLOR_DANGER), LV_STATE_PRESSED);
+    lv_label_set_text(s_icons[i], LV_SYMBOL_TRASH);
+    lv_obj_set_style_text_color(s_icons[i], lv_color_hex(COLOR_TEXT), 0);
+    lv_obj_set_style_text_color(s_subs[i], lv_color_hex(COLOR_TEXT), 0);
+    lv_label_set_text(s_subs[i], T("Chạm lần nữa để xóa", "Tap again to delete"));
+}
+
+/* The finger lifts from the row it armed (or slides off it): the 3 s to disarm start now */
+void on_row_released(lv_event_t *e)
+{
+    const int i = static_cast<int>(reinterpret_cast<intptr_t>(lv_event_get_user_data(e)));
+    if (i != s_row_del_armed || s_row_del_timer) {
+        return;
+    }
+    s_row_del_timer = lv_timer_create([](lv_timer_t *) {
+        s_row_del_timer = nullptr;      /* a one-shot timer: LVGL deletes it */
+        disarm_row_delete();
+    }, 3000, nullptr);
+    lv_timer_set_repeat_count(s_row_del_timer, 1);
+}
+
 void on_row(lv_event_t *e)
 {
     const int i = static_cast<int>(reinterpret_cast<intptr_t>(lv_event_get_user_data(e)));
     if (i < 0 || i >= static_cast<int>(s_entries.size()) || s_recording) {
         return;
     }
+    if (i == s_row_del_armed) {
+        disarm_row_delete();
+        const std::string path = path_of(s_entries[i].name);
+        if (s_playing && path == s_play_path) {
+            return;     /* never under a running player (the list hides while one plays) */
+        }
+        if (unlink(path.c_str()) == 0) {
+            ESP_LOGI(TAG, "deleted %s", path.c_str());
+        } else {
+            ESP_LOGW(TAG, "could not delete %s", path.c_str());
+        }
+        show_screen(Screen::List);      /* the rows and the time left again */
+        return;
+    }
+    disarm_row_delete();
     open_player(i);
 }
 
@@ -660,8 +733,15 @@ void show_list()
         }
         s_play_index = found;
     }
+    if (s_row_del_timer) {
+        lv_timer_delete(s_row_del_timer);
+        s_row_del_timer = nullptr;
+    }
+    s_row_del_armed = -1;
     lv_obj_clean(s_list);
     s_subs.clear();
+    s_rows.clear();
+    s_icons.clear();
     if (s_entries.empty()) {
         lv_obj_remove_flag(s_empty, LV_OBJ_FLAG_HIDDEN);
     } else {
@@ -678,6 +758,10 @@ void show_list()
         lv_obj_set_style_bg_color(row, lv_color_hex(COLOR_ROW_ON), LV_STATE_PRESSED);
         lv_obj_set_style_opa(row, LV_OPA_50, LV_STATE_DISABLED);
         lv_obj_add_event_cb(row, on_row, LV_EVENT_SHORT_CLICKED, user);
+        lv_obj_add_event_cb(row, on_row_long, LV_EVENT_LONG_PRESSED, user);
+        lv_obj_add_event_cb(row, on_row_released, LV_EVENT_RELEASED, user);
+        lv_obj_add_event_cb(row, on_row_released, LV_EVENT_PRESS_LOST, user);   /* the finger slid into a scroll */
+        s_rows.push_back(row);
         if (s_recording) {
             lv_obj_add_state(row, LV_STATE_DISABLED);   /* recording and playing exclude each other */
         }
@@ -687,6 +771,7 @@ void show_list()
         lv_obj_set_style_text_font(icon, &lv_font_montserrat_24, 0);
         lv_obj_set_style_text_color(icon, lv_color_hex(COLOR_SUB), 0);
         lv_obj_align(icon, LV_ALIGN_LEFT_MID, 18, 0);
+        s_icons.push_back(icon);
 
         lv_obj_t *title = lv_label_create(row);
         lv_label_set_text(title, title_of(s_entries[i].name).c_str());
@@ -1238,6 +1323,13 @@ void forget_ui()
     s_play_del_armed = false;
     s_dragging = false;
     s_subs.clear();
+    s_rows.clear();
+    s_icons.clear();
+    s_row_del_armed = -1;
+    if (s_row_del_timer) {
+        lv_timer_delete(s_row_del_timer);
+        s_row_del_timer = nullptr;
+    }
 }
 
 /* ① the list: title and gear, state, the red strip while recording, the rows, the record button over them */
