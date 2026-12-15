@@ -15,6 +15,7 @@
 #include <cmath>
 #include <cstdio>
 #include <cstdlib>
+#include <cstring>
 #include "esp_log.h"
 #include "bsp/esp-bsp.h"
 #include "lvgl.h"
@@ -100,7 +101,7 @@ struct Ui {
     lv_obj_t *edge;             // edge-mode content
     lv_obj_t *num;              // large angle
     lv_obj_t *sub;              // axes, "Level" or a message
-    lv_obj_t *edge_box;         // edge-mode readout (and vial), turned so it reads upright
+    lv_obj_t *edge_box;         // edge-mode readout, turned so it reads upright
     lv_obj_t *edge_num;
     lv_obj_t *edge_sub;
     /* modern */
@@ -111,8 +112,9 @@ struct Ui {
     lv_obj_t *b_target;
     lv_obj_t *b_vbubble;
     lv_obj_t *b_hbubble;
-    lv_obj_t *b_ebubble;
-    lv_obj_t *b_marks[6];
+    lv_obj_t *b_etube[2];       // edge mode: lying along the screen, standing along it
+    lv_obj_t *b_ebubble[2];
+    lv_obj_t *b_marks[8];
 };
 
 Ui s_ui;
@@ -174,19 +176,62 @@ void fmt_signed(char *out, size_t n, float v)
     snprintf(out, n, "%c%d.%d°", t < 0 ? '-' : '+', abs(t) / 10, abs(t) % 10);
 }
 
+/*
+ * Setters that do nothing when the value does not change. Every style or text set invalidates the
+ * object (and a position set through lv_obj_align its layout), and the timer runs 25 times a second:
+ * setting the background of the root each time would redraw the whole screen 25 times a second.
+ */
+void set_text(lv_obj_t *l, const char *text)
+{
+    if (strcmp(lv_label_get_text(l), text) != 0) {
+        lv_label_set_text(l, text);
+    }
+}
+
+void set_text_color(lv_obj_t *o, uint32_t color)
+{
+    const lv_color_t c = lv_color_hex(color);
+    if (!lv_color_eq(lv_obj_get_style_text_color(o, LV_PART_MAIN), c)) {
+        lv_obj_set_style_text_color(o, c, 0);
+    }
+}
+
+void set_bg_color(lv_obj_t *o, uint32_t color)
+{
+    const lv_color_t c = lv_color_hex(color);
+    if (!lv_color_eq(lv_obj_get_style_bg_color(o, LV_PART_MAIN), c)) {
+        lv_obj_set_style_bg_color(o, c, 0);
+    }
+}
+
+void set_border_color(lv_obj_t *o, uint32_t color)
+{
+    const lv_color_t c = lv_color_hex(color);
+    if (!lv_color_eq(lv_obj_get_style_border_color(o, LV_PART_MAIN), c)) {
+        lv_obj_set_style_border_color(o, c, 0);
+    }
+}
+
+/* Offset from the center: the objects that move were centered when built (lv_obj_center), and
+ * lv_obj_set_pos skips an unchanged position, where lv_obj_align would refresh the layout each time */
+void move(lv_obj_t *o, float x, float y)
+{
+    lv_obj_set_pos(o, lroundf(x), lroundf(y));
+}
+
 void set_sub(lv_obj_t *l, const char *text, uint32_t color)
 {
     if (message_shown()) {
         return;
     }
     s_msg_until = 0;
-    lv_label_set_text(l, text);
-    lv_obj_set_style_text_color(l, lv_color_hex(color), 0);
+    set_text(l, text);
+    set_text_color(l, color);
 }
 
 void set_root_bg(uint32_t color)
 {
-    lv_obj_set_style_bg_color(s_ui.root, lv_color_hex(color), 0);
+    set_bg_color(s_ui.root, color);
 }
 
 void update_flat(float tx, float ty, float tilt)
@@ -206,8 +251,10 @@ void update_flat(float tx, float ty, float tilt)
             dx *= A_TRAVEL / r;
             dy *= A_TRAVEL / r;
         }
-        lv_obj_align(s_ui.a_ring_mov, LV_ALIGN_CENTER, lroundf(dx), lroundf(dy));
-        lv_label_set_text_fmt(s_ui.num, "%d°", static_cast<int>(lroundf(tilt)));
+        move(s_ui.a_ring_mov, dx, dy);
+        char num[16];
+        snprintf(num, sizeof(num), "%d°", static_cast<int>(lroundf(tilt)));
+        set_text(s_ui.num, num);
         set_root_bg(level ? A_LEVEL_BG : A_BG);
         set_sub(s_ui.sub, level ? T("Cân bằng", "Level") : line, level ? A_FG : A_SUB);
         return;
@@ -221,22 +268,22 @@ void update_flat(float tx, float ty, float tilt)
         bx *= B_DIAL_TRAVEL / r;
         by *= B_DIAL_TRAVEL / r;
     }
-    lv_obj_align(s_ui.b_bubble, LV_ALIGN_CENTER, lroundf(bx), lroundf(by));
+    move(s_ui.b_bubble, bx, by);
     const int vt = B_VTUBE_H / 2 - 20 - 26;
-    lv_obj_align(s_ui.b_vbubble, LV_ALIGN_CENTER, 0, lroundf(clampf(-ty / FULL_SCALE_DEG, 1) * vt));
+    move(s_ui.b_vbubble, 0, clampf(-ty / FULL_SCALE_DEG, 1) * vt);
     const int ht = B_HTUBE_W / 2 - 20 - 26;
-    lv_obj_align(s_ui.b_hbubble, LV_ALIGN_CENTER, lroundf(clampf(tx / FULL_SCALE_DEG, 1) * ht), 0);
+    move(s_ui.b_hbubble, clampf(tx / FULL_SCALE_DEG, 1) * ht, 0);
 
-    const lv_color_t mark = lv_color_hex(level ? B_MARK_LEVEL : B_MARK);
-    lv_obj_set_style_border_color(s_ui.b_target, mark, 0);
-    for (lv_obj_t *m : s_ui.b_marks) {
-        if (m) {
-            lv_obj_set_style_bg_color(m, mark, 0);
-        }
+    const uint32_t mark = level ? B_MARK_LEVEL : B_MARK;
+    set_border_color(s_ui.b_target, mark);
+    for (int i = 0; i < 4; i++) {
+        set_bg_color(s_ui.b_marks[i], mark);
     }
     const int t10 = static_cast<int>(lroundf(tilt * 10));
-    lv_label_set_text_fmt(s_ui.num, "%d.%d°", t10 / 10, t10 % 10);
-    lv_obj_set_style_text_color(s_ui.num, lv_color_hex(level ? B_MARK_LEVEL : B_TEXT), 0);
+    char num[16];
+    snprintf(num, sizeof(num), "%d.%d°", t10 / 10, t10 % 10);
+    set_text(s_ui.num, num);
+    set_text_color(s_ui.num, level ? B_MARK_LEVEL : B_TEXT);
     set_sub(s_ui.sub, level ? T("Cân bằng", "Level") : line, level ? B_MARK_LEVEL : B_SUB);
 }
 
@@ -255,7 +302,19 @@ float wrap180(float a)
 void set_quarter(int q)
 {
     s_quarter = q;
+    /* Only the small readout is turned: a turned object is drawn through a layer of its own size,
+     * redrawn whenever something inside it changes */
     lv_obj_set_style_transform_rotation(s_ui.edge_box, q * 900, 0);
+    if (s_style == STYLE_CLASSIC) {
+        /* The vial lies along the edge on the surface, above the readout as seen upright */
+        static const lv_flex_flow_t flow[4] = {
+            LV_FLEX_FLOW_COLUMN, LV_FLEX_FLOW_ROW_REVERSE, LV_FLEX_FLOW_COLUMN_REVERSE, LV_FLEX_FLOW_ROW
+        };
+        lv_obj_set_flex_flow(s_ui.edge, flow[q]);
+        lv_obj_set_flex_align(s_ui.edge, LV_FLEX_ALIGN_SPACE_EVENLY, LV_FLEX_ALIGN_CENTER, LV_FLEX_ALIGN_CENTER);
+        lv_obj_set_flag(s_ui.b_etube[0], LV_OBJ_FLAG_HIDDEN, q % 2 != 0);
+        lv_obj_set_flag(s_ui.b_etube[1], LV_OBJ_FLAG_HIDDEN, q % 2 == 0);
+    }
 }
 
 /* roll: angle of the lower edge, positive when its right end is higher; full: screen rotation */
@@ -264,25 +323,31 @@ void update_edge(float roll, float full)
     const bool level = fabsf(roll) < LEVEL_TOL_DEG;
     const int t10 = static_cast<int>(lroundf(fabsf(roll) * 10));
     if (s_style == STYLE_MODERN) {
-        if (fabsf(full - s_roll) > 0.05f) {
+        if (fabsf(full - s_roll) > 0.1f) {        /* the whole content area is redrawn */
             s_roll = full;
             lv_obj_invalidate(s_ui.a_horizon);
         }
-        lv_label_set_text_fmt(s_ui.edge_num, "%d°", static_cast<int>(lroundf(fabsf(roll))));
+        char num[16];
+        snprintf(num, sizeof(num), "%d°", static_cast<int>(lroundf(fabsf(roll))));
+        set_text(s_ui.edge_num, num);
         set_root_bg(level ? A_LEVEL_BG : A_BG);
         set_sub(s_ui.edge_sub, level ? T("Cân bằng", "Level") : T("Đo cạnh", "Edge"), level ? A_FG : A_SUB);
         return;
     }
     s_roll = full;
-    const int travel = B_HTUBE_W / 2 - 20 - 36;
-    /* The bubble goes to the higher end of the edge */
-    lv_obj_align(s_ui.b_ebubble, LV_ALIGN_CENTER, lroundf(clampf(roll / FULL_SCALE_DEG, 1) * travel), 0);
-    const lv_color_t mark = lv_color_hex(level ? B_MARK_LEVEL : B_MARK);
-    for (int i = 4; i < 6; i++) {
-        lv_obj_set_style_bg_color(s_ui.b_marks[i], mark, 0);
+    /* The bubble goes to the higher end of the edge. The world's "right" on the screen is the screen's
+     * right turned clockwise by the quarter turns: right, down, left, up */
+    const float k = clampf(roll / FULL_SCALE_DEG, 1) * (B_HTUBE_W / 2 - 20 - 36);
+    static const int dir[4][2] = { { 1, 0 }, { 0, 1 }, { -1, 0 }, { 0, -1 } };
+    move(s_ui.b_ebubble[s_quarter % 2], k * dir[s_quarter][0], k * dir[s_quarter][1]);
+    const uint32_t mark = level ? B_MARK_LEVEL : B_MARK;
+    for (int i = 4; i < 8; i++) {
+        set_bg_color(s_ui.b_marks[i], mark);
     }
-    lv_label_set_text_fmt(s_ui.edge_num, "%d.%d°", t10 / 10, t10 % 10);
-    lv_obj_set_style_text_color(s_ui.edge_num, lv_color_hex(level ? B_MARK_LEVEL : B_TEXT), 0);
+    char num[16];
+    snprintf(num, sizeof(num), "%d.%d°", t10 / 10, t10 % 10);
+    set_text(s_ui.edge_num, num);
+    set_text_color(s_ui.edge_num, level ? B_MARK_LEVEL : B_TEXT);
     set_sub(s_ui.edge_sub, level ? T("Cân bằng", "Level") : T("Đo cạnh", "Edge"), level ? B_MARK_LEVEL : B_SUB);
 }
 
@@ -636,9 +701,9 @@ void build_classic(lv_obj_t *root)
     lv_obj_t *edge = page(root);
     s_ui.edge = edge;
     lv_obj_add_flag(edge, LV_OBJ_FLAG_HIDDEN);
-    s_ui.edge_box = column(edge, B_HTUBE_W);
-    lv_obj_set_style_pad_row(s_ui.edge_box, 24, 0);
-    tube(s_ui.edge_box, B_HTUBE_W, B_EDGE_TUBE_T, false, &s_ui.b_marks[4], &s_ui.b_ebubble);
+    s_ui.b_etube[0] = tube(edge, B_HTUBE_W, B_EDGE_TUBE_T, false, &s_ui.b_marks[4], &s_ui.b_ebubble[0]);
+    s_ui.b_etube[1] = tube(edge, B_HTUBE_W, B_EDGE_TUBE_T, true, &s_ui.b_marks[6], &s_ui.b_ebubble[1]);
+    s_ui.edge_box = column(edge, LV_SIZE_CONTENT);
     s_ui.edge_num = label(s_ui.edge_box, &phone_font_level_64, B_TEXT, "0.0°");
     s_ui.edge_sub = label(s_ui.edge_box, phone_font_by_size(20), B_SUB, "");
 }
