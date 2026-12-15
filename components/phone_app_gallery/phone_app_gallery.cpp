@@ -193,7 +193,7 @@ bool decode_file(const std::string &name, Picture &pic)
             .conv_std = JPEG_YUV_RGB_CONV_STD_BT601,
         };
         uint32_t len = 0;
-        ok = pic.data && jpeg_decoder_process(s_dec, &cfg, in, st.st_size, pic.data, out_size, &len) == ESP_OK;
+        ok = pic.data && phone_jpeg_decode(s_dec, &cfg, in, st.st_size, pic.data, out_size, &len) == ESP_OK;
     }
     free(in);
     if (!ok) {
@@ -1172,11 +1172,21 @@ bool PhoneGallery::close()
     return true;
 }
 
+/* In the background (home, recents, another app): no thumbnails are made behind the app in front.
+ * They decoded JPEGs and ran the PPA next to the Camera preview, which hung the PPA (phone_frame.h). */
+bool PhoneGallery::pause()
+{
+    stop_worker();
+    return true;
+}
+
 /* Back from another app (the camera): show the new photos */
 bool PhoneGallery::resume()
 {
     if (s_root && s_view_index < 0) {
         reload();
+    } else if (s_root) {
+        start_worker();
     }
     return true;
 }

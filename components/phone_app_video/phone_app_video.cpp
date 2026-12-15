@@ -481,7 +481,7 @@ void player_task(void *)
                         }
                     }
                     uint32_t len = 0;
-                    if (rgb && jpeg_decoder_process(dec, &dec_cfg, in, size, rgb, rgb_size, &len) == ESP_OK) {
+                    if (rgb && phone_jpeg_decode(dec, &dec_cfg, in, size, rgb, rgb_size, &len) == ESP_OK) {
                         ppa_srm_oper_config_t op = {};
                         op.in.buffer = rgb;
                         op.in.pic_w = buf_w;

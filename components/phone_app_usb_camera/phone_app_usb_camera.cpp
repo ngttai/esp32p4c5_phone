@@ -336,7 +336,7 @@ void worker(void *)
                     rgb_h = rgb ? buf_h : 0;
                 }
                 uint32_t len = 0;
-                if (rgb && jpeg_decoder_process(dec, &dec_cfg, frame->data, frame->data_len, rgb, rgb_size, &len) == ESP_OK) {
+                if (rgb && phone_jpeg_decode(dec, &dec_cfg, frame->data, frame->data_len, rgb, rgb_size, &len) == ESP_OK) {
                     /* fit the room for the picture in 1/16 steps */
                     const bool turned = s_rotate && w > h;
                     const int rw = turned ? h : w;

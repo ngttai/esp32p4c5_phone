@@ -331,7 +331,7 @@ int take_photo(ppa_client_handle_t ppa, const Frame &f, const void *frame, uint8
             for (const int q : JPEG_QUALITIES) {
                 cfg.image_quality = q;
                 /* fails when the picture does not fit in the buffer */
-                if (jpeg_encoder_process(enc, &cfg, spare, static_cast<uint32_t>(w) * h * 2, s_jpg, s_jpg_size, &len) ==
+                if (phone_jpeg_encode(enc, &cfg, spare, static_cast<uint32_t>(w) * h * 2, s_jpg, s_jpg_size, &len) ==
                         ESP_OK) {
                     encoded = true;
                     break;
@@ -511,7 +511,7 @@ bool video_frame(ppa_client_handle_t ppa, const Frame &f, const void *frame, Rec
     const bool scaled = phone_ppa_srm(ppa, &op) == ESP_OK;
     const int64_t t1 = esp_timer_get_time();
     if (!scaled ||
-            jpeg_encoder_process(s_video.enc, &cfg, s_video.frame, VIDEO_W * VIDEO_H * 2, s_jpg, s_jpg_size, &len) !=
+            phone_jpeg_encode(s_video.enc, &cfg, s_video.frame, VIDEO_W * VIDEO_H * 2, s_jpg, s_jpg_size, &len) !=
             ESP_OK) {
         ESP_LOGE(TAG, "video frame failed");
         *why = RESULT_FAILED;
@@ -1138,7 +1138,7 @@ bool load_view()
         };
         uint32_t len = 0;
         ok = pix && jpeg_new_decoder_engine(&eng, &dec) == ESP_OK &&
-             jpeg_decoder_process(dec, &cfg, in, length, pix, out_size, &len) == ESP_OK;
+             phone_jpeg_decode(dec, &cfg, in, length, pix, out_size, &len) == ESP_OK;
     }
     if (ok) {
         int steps = PREVIEW_W * 16 / w;

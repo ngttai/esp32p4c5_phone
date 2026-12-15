@@ -298,7 +298,7 @@ uint8_t *build_jpeg(const char *src, bool rgb888, int dw = W, int dh = H, bool q
             .conv_std = JPEG_YUV_RGB_CONV_STD_BT601,
         };
         uint32_t out_len = 0;
-        ok = jpeg_decoder_process(engine, &cfg, in, in_len, dec, dec_size, &out_len) == ESP_OK;
+        ok = phone_jpeg_decode(engine, &cfg, in, in_len, dec, dec_size, &out_len) == ESP_OK;
     }
     if (engine) {
         jpeg_del_decoder_engine(engine);

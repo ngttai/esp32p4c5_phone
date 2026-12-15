@@ -103,7 +103,7 @@ void player_task(void *)
             ESP_LOGI(TAG, "%s: %d x %d", s_path.c_str(), w, h);
         }
         uint32_t len = 0;
-        if (jpeg_decoder_process(dec, &dec_cfg, in, size, out[back], out_size, &len) != ESP_OK) {
+        if (phone_jpeg_decode(dec, &dec_cfg, in, size, out[back], out_size, &len) != ESP_OK) {
             if (++bad > BAD_FRAMES) {
                 break;
             }

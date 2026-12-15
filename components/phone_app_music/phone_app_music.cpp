@@ -214,7 +214,7 @@ bool load_cover(const std::string &path, int slot)
         };
         uint32_t len = 0;
         if (!rgb || jpeg_new_decoder_engine(&eng_cfg, &dec) != ESP_OK ||
-                jpeg_decoder_process(dec, &cfg, in, size, rgb, out_size, &len) != ESP_OK ||
+                phone_jpeg_decode(dec, &cfg, in, size, rgb, out_size, &len) != ESP_OK ||
                 ppa_register_client(&ppa_cfg, &ppa) != ESP_OK) {
             ESP_LOGW(TAG, "cover of %s cannot be decoded (%d x %d)", path.c_str(), w, h);
             goto done;

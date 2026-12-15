@@ -256,10 +256,10 @@ void decode_task(void *)
             op.rotation_angle = LANDSCAPE_ROTATION;
             op.scale_x = 1.0f;
             op.scale_y = 1.0f;
-            ok = jpeg_decoder_process(s_dec, &cfg, s_in[in], s_ready_len, s_turn, s_turn_size, &len) == ESP_OK &&
+            ok = phone_jpeg_decode(s_dec, &cfg, s_in[in], s_ready_len, s_turn, s_turn_size, &len) == ESP_OK &&
                  phone_ppa_srm(s_ppa, &op) == ESP_OK;
         } else if (ok) {
-            ok = jpeg_decoder_process(s_dec, &cfg, s_in[in], s_ready_len, s_out[back], s_out_size, &len) == ESP_OK;
+            ok = phone_jpeg_decode(s_dec, &cfg, s_in[in], s_ready_len, s_out[back], s_out_size, &len) == ESP_OK;
         }
         if (ok) {
             if (phone_frame_lock(50)) {
