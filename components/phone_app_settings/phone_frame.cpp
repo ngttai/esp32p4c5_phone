@@ -8,6 +8,7 @@
 #include "freertos/FreeRTOS.h"
 #include "freertos/semphr.h"
 #include "freertos/task.h"
+#include "soc/dma2d_struct.h"
 
 namespace {
 
@@ -47,8 +48,10 @@ esp_err_t phone_ppa_srm(ppa_client_handle_t client, ppa_srm_oper_config_t *op)
     SemaphoreHandle_t lock = dma2d_lock();
     esp_err_t err = ppa_do_scale_rotate_mirror(client, op);
     if (err == ESP_OK && xSemaphoreTake(done, pdMS_TO_TICKS(PPA_TIMEOUT_MS)) != pdTRUE) {
-        ESP_LOGE(TAG, "PPA hung: no result in %u ms (task %s), restart", static_cast<unsigned>(PPA_TIMEOUT_MS),
-                 pcTaskGetName(nullptr));
+        /* axi_err: AXI read id/resp and write resp error counts of the 2D-DMA (0 when the bus saw no error) */
+        ESP_LOGE(TAG, "PPA hung: no result in %u ms (task %s, axi_err %08lx), restart",
+                 static_cast<unsigned>(PPA_TIMEOUT_MS), pcTaskGetName(nullptr),
+                 static_cast<unsigned long>(DMA2D.axi_err.val));
         vTaskDelay(pdMS_TO_TICKS(500));   /* the log reaches the card */
         phone_update_before_failure_restart();
         esp_restart();
@@ -88,4 +91,18 @@ bool phone_frame_lock(uint32_t timeout_ms)
 uint32_t phone_frame_lock_fails(void)
 {
     return s_lock_fails.load(std::memory_order_relaxed);
+}
+
+/* The LVGL adapter copies each flushed area into the frame buffer with the 2D-DMA (TRIPLE_PARTIAL tear avoidance,
+ * display_bridge_dma2d_copy_sync) under a mutex of its own, so the screen copy still ran next to the Camera PPA:
+ * PPA hung ~2 s after a photo. Linker --wrap (CMakeLists.txt) puts it under the same 2D-DMA lock.
+ * Raising the adapter: check the function still exists and is still called from another file (else --wrap misses). */
+extern "C" esp_err_t __real_display_bridge_dma2d_copy_sync(void *trans_desc, uint32_t timeout_ms);
+
+extern "C" esp_err_t __wrap_display_bridge_dma2d_copy_sync(void *trans_desc, uint32_t timeout_ms)
+{
+    SemaphoreHandle_t lock = dma2d_lock();
+    const esp_err_t err = __real_display_bridge_dma2d_copy_sync(trans_desc, timeout_ms);
+    xSemaphoreGive(lock);
+    return err;
 }

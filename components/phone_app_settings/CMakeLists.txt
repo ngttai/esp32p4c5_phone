@@ -16,3 +16,5 @@ target_compile_options(${COMPONENT_LIB} PRIVATE -Wno-missing-field-initializers)
 target_link_libraries(${COMPONENT_LIB} INTERFACE "-Wl,--wrap=esp_netif_transmit" "-Wl,--wrap=esp_netif_receive")
 # crash trace (phone_crash.cpp): record a panic before ESP-IDF handles it
 target_link_libraries(${COMPONENT_LIB} INTERFACE "-Wl,--wrap=esp_panic_handler")
+# 2D-DMA lock (phone_frame.cpp): the LVGL adapter's frame buffer copy
+target_link_libraries(${COMPONENT_LIB} INTERFACE "-Wl,--wrap=display_bridge_dma2d_copy_sync")

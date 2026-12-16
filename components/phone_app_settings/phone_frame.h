@@ -24,7 +24,8 @@ esp_err_t phone_ppa_srm(ppa_client_handle_t client, ppa_srm_oper_config_t *op);
  * jpeg_decoder_process() / jpeg_encoder_process() under the 2D-DMA lock. The JPEG codec and the PPA both move
  * their pixels through the 2D-DMA, and two transfers at once (Gallery thumbnails behind the Camera preview) broke
  * one of them: an AXI read error (axi_err rid_err_cnt 1), then a PPA that never finished (restart) or a decode
- * time-out. Every app runs its JPEG and PPA work through these, so only one 2D-DMA transfer runs at a time.
+ * time-out. Every app runs its JPEG and PPA work through these, and the LVGL adapter's frame buffer copy is
+ * wrapped onto the same lock (phone_frame.cpp), so only one 2D-DMA transfer runs at a time.
  */
 esp_err_t phone_jpeg_decode(jpeg_decoder_handle_t dec, const jpeg_decode_cfg_t *cfg, const uint8_t *in, uint32_t in_size,
                             uint8_t *out, uint32_t out_size, uint32_t *len);
