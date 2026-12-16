@@ -1,0 +1,67 @@
+esp_hosted 2.12.13: the two transport mempools (SDIO buffers about 32 KB, common TX pool about 24 KB, internal DMA
+RAM) keep their memory across deinit/init. Before, Wi-Fi off freed it and Wi-Fi on asked again; once the internal
+RAM was in pieces (Gallery, Camera, Recorder, Radio) init asserted in sdio_mempool_create or
+transport_drv_common_mempool_create (tests of 2026-12-16). Applied at configure time by CMakeLists.txt.
+
+--- a/host/drivers/transport/sdio/sdio_drv.c
++++ b/host/drivers/transport/sdio/sdio_drv.c
+@@ -240,12 +240,28 @@
+ static void sdio_read_task(void const* pvParameters);
+ static void sdio_process_rx_task(void const* pvParameters);
+ 
++/* Local patch: the pool memory (about 32 KB of internal DMA RAM) is taken once and kept across deinit/init.
++ * Destroying it at deinit (Wi-Fi off) and asking again at init (Wi-Fi on) asserted here when the internal RAM
++ * had been cut into pieces meanwhile ("mempool create failed: no mem", panic after Wi-Fi off and on). */
++static void *sdio_mp_mem;
++static size_t sdio_mp_mem_size;
++
+ static inline void sdio_mempool_create(int tx_q_size, int rx_q_size)
+ {
+ #if H_USE_MEMPOOL
++	/* at least OS_MEMPOOL_BYTES() (mempool_ll.h, not on the include path): block plus a 4-byte header, 4-aligned */
++	size_t need = (size_t)(rx_q_size + MIN_MEMPOOL_REQ) * (MAX_SDIO_BUFFER_SIZE + 8);
++	if (sdio_mp_mem && sdio_mp_mem_size < need) {
++		g_h.funcs->_h_free(sdio_mp_mem);
++		sdio_mp_mem = NULL;
++	}
++	if (!sdio_mp_mem) {
++		sdio_mp_mem = transport_util_malloc(need, HOSTED_MEM_CAP_DMA);
++		sdio_mp_mem_size = sdio_mp_mem ? need : 0;
++	}
+ 	hosted_mempool_config_t config = {
+-		.pre_allocated_mem = NULL,
+-		.pre_allocated_mem_size = 0,
++		.pre_allocated_mem = sdio_mp_mem,
++		.pre_allocated_mem_size = sdio_mp_mem_size,
+ 		// allocate enough blocks to handle full RX and possible peak tx requests
+ 		.num_blocks = rx_q_size + MIN_MEMPOOL_REQ,
+ 		.block_size = MAX_SDIO_BUFFER_SIZE,
+--- a/host/drivers/transport/transport_drv.c
++++ b/host/drivers/transport/transport_drv.c
+@@ -280,12 +280,24 @@
+ 
+ static hosted_mempool_t * mempool_common = NULL;
+ 
++/* Local patch: the pool memory (about 24 KB of internal DMA RAM) is taken once and kept across deinit/init, like
++ * the SDIO mempool (esp_hosted-sdio-mempool-keep.patch). Asking again at every Wi-Fi on asserted here once the
++ * internal RAM had been cut into pieces (test of 2026-12-16: Radio streaming, Wi-Fi off and on). */
++static void *mempool_common_mem;
++static size_t mempool_common_mem_size;
++
+ static hosted_mempool_t * transport_drv_common_mempool_create(void)
+ {
+ 	if (!mempool_common) {
++		/* at least OS_MEMPOOL_BYTES() (mempool_ll.h, not on the include path): block plus a 4-byte header */
++		size_t need = (size_t)(H_TRANSPORT_QUEUE_SIZE + MEMPOOL_PADDING) * (ESP_TRANSPORT_MAX_BUF_SIZE + 8);
++		if (!mempool_common_mem) {
++			mempool_common_mem = transport_util_malloc(need, HOSTED_MEM_CAP_DMA);
++			mempool_common_mem_size = mempool_common_mem ? need : 0;
++		}
+ 		hosted_mempool_config_t config = {
+-			.pre_allocated_mem = NULL,
+-			.pre_allocated_mem_size = 0,
++			.pre_allocated_mem = mempool_common_mem,
++			.pre_allocated_mem_size = mempool_common_mem_size,
+ 			.num_blocks = H_TRANSPORT_QUEUE_SIZE + MEMPOOL_PADDING,
+ 			.block_size = ESP_TRANSPORT_MAX_BUF_SIZE,
+ 			.alignment_in_bytes = HOSTED_MEM_ALIGNMENT_64,
