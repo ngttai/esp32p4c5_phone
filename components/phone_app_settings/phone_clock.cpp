@@ -6,6 +6,7 @@
 #include <cstring>
 #include <sys/time.h>
 #include "esp_crt_bundle.h"
+#include "esp_heap_caps.h"
 #include "esp_http_client.h"
 #include "esp_log.h"
 #include "esp_netif_sntp.h"
@@ -42,6 +43,9 @@ std::atomic<uint8_t> s_tz_src{SRC_NONE};
 std::atomic<int64_t> s_nitz_us{0};                  // esp_timer time of the last NITZ, 0 = none
 std::atomic<bool> s_meteo_busy{false};
 esp_timer_handle_t s_meteo_timer;                   // 30 s after a link comes up, then once a day
+esp_timer_handle_t s_meteo_take;                    // puts the answer in use from the timer task (NVS write)
+char s_meteo_url[200];                              // written before the fetch task starts, read by it
+std::atomic<int> s_meteo_off{0};
 
 struct Lock {
     Lock()
@@ -172,12 +176,13 @@ void coord_text(int32_t v, char *out, size_t len)
     snprintf(out, len, "%s%ld.%04ld", v < 0 ? "-" : "", static_cast<long>(a / 10000), static_cast<long>(a % 10000));
 }
 
-/* Zone of the Weather location from Open-Meteo, when no NITZ came in the last day */
-void meteo_run()
+/* Zone of the Weather location from Open-Meteo, when no NITZ came in the last day. Timer task (internal stack:
+ * NVS): false when there is nothing to ask, else the URL is in s_meteo_url */
+bool meteo_prepare()
 {
     const int64_t nitz = s_nitz_us;
     if (!s_tz_auto || (nitz && esp_timer_get_time() - nitz < DAY_US) || !network_up()) {
-        return;
+        return false;
     }
     nvs_handle_t h;
     int32_t lat = 0, lon = 0, acc = 0;
@@ -189,15 +194,21 @@ void meteo_run()
     }
     if (!have) {
         ESP_LOGD(TAG, "tz auto: no Weather location");
-        return;
+        return false;
     }
-    char la[16], lo[16], url[200];
+    char la[16], lo[16];
     coord_text(lat, la, sizeof(la));
     coord_text(lon, lo, sizeof(lo));
-    snprintf(url, sizeof(url),
+    snprintf(s_meteo_url, sizeof(s_meteo_url),
              "https://api.open-meteo.com/v1/forecast?latitude=%s&longitude=%s&timezone=auto&forecast_days=1", la, lo);
+    return true;
+}
+
+/* The HTTPS request, in a task with a PSRAM stack: no flash or NVS here. The offset is put in use by s_meteo_take. */
+void meteo_fetch()
+{
     esp_http_client_config_t cfg = {};
-    cfg.url = url;
+    cfg.url = s_meteo_url;
     cfg.timeout_ms = 10000;
     cfg.buffer_size_tx = 1024;
     cfg.crt_bundle_attach = esp_crt_bundle_attach;
@@ -224,16 +235,17 @@ void meteo_run()
         ESP_LOGW(TAG, "tz auto: Open-Meteo answered %d", status);
         return;
     }
-    tz_take(atoi(p + strlen("\"utc_offset_seconds\":")), SRC_METEO);
+    s_meteo_off = atoi(p + strlen("\"utc_offset_seconds\":"));
+    esp_timer_start_once(s_meteo_take, 0);
 }
 
 void meteo_task(void *)
 {
-    meteo_run();
+    meteo_fetch();
     esp_timer_stop(s_meteo_timer);
     esp_timer_start_once(s_meteo_timer, DAY_US);
     s_meteo_busy = false;
-    vTaskDelete(nullptr);
+    vTaskDeleteWithCaps(nullptr);
 }
 
 void meteo_later(int64_t us)
@@ -265,8 +277,18 @@ extern "C" void phone_clock_init(void)
     esp_timer_create(&args, &s_stop_timer);
     const esp_timer_create_args_t meteo = {
         .callback = [](void *) {
-            if (!s_meteo_busy.exchange(true) &&
-                    xTaskCreate(meteo_task, "clock_tz", 8192, nullptr, 1, nullptr) != pdPASS) {
+            if (s_meteo_busy.exchange(true)) {
+                return;
+            }
+            if (!meteo_prepare()) {
+                s_meteo_busy = false;
+                meteo_later(DAY_US);
+                return;
+            }
+            /* TLS needs ~8 KB of stack for a few seconds: PSRAM, so internal (DMA) RAM is not cut up meanwhile */
+            if (xTaskCreatePinnedToCoreWithCaps(meteo_task, "clock_tz", 8192, nullptr, 1, nullptr, tskNO_AFFINITY,
+                                                MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT) != pdPASS) {
+                ESP_LOGW(TAG, "tz auto: no RAM for the request");
                 s_meteo_busy = false;
             }
         },
@@ -276,6 +298,16 @@ extern "C" void phone_clock_init(void)
         .skip_unhandled_events = true,
     };
     esp_timer_create(&meteo, &s_meteo_timer);
+    const esp_timer_create_args_t take = {
+        .callback = [](void *) {
+            tz_take(s_meteo_off, SRC_METEO);
+        },
+        .arg = nullptr,
+        .dispatch_method = ESP_TIMER_TASK,
+        .name = "clock_tz_take",
+        .skip_unhandled_events = false,
+    };
+    esp_timer_create(&take, &s_meteo_take);
     s_tz_auto = phone_pref_get("tz_auto", 1) != 0;
     tz_load();
     if (s_tz_auto && s_tz_src != SRC_NONE) {
