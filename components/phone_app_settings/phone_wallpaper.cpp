@@ -75,6 +75,8 @@ struct Job {
 
 SemaphoreHandle_t s_mtx;                      // s_src, s_blur, s_missing
 QueueHandle_t s_jobs;
+SemaphoreHandle_t s_run_mtx;                  // s_jobs and s_running together
+bool s_running;                               // a worker exists; it ends once the queue is empty
 char s_src[2][PHONE_WALL_SRC_MAX];
 bool s_blur = true;
 bool s_missing[2];
@@ -586,10 +588,25 @@ void boot(const Choice &c)
     }
 }
 
+/* Next job, or false when there is none: then the worker is marked gone under the same lock post() takes,
+ * so a job posted meanwhile starts a new one */
+bool next_job(Job &job)
+{
+    xSemaphoreTake(s_run_mtx, portMAX_DELAY);
+    const bool got = xQueueReceive(s_jobs, &job, 0) == pdTRUE;
+    if (!got) {
+        s_running = false;
+    }
+    xSemaphoreGive(s_run_mtx);
+    return got;
+}
+
+/* Runs only while there are jobs: its 4 KB stack is internal RAM (the card and the NVS need one), which the
+ * camera and video need when no wallpaper is being made */
 void worker(void *)
 {
     Job job;
-    while (xQueueReceive(s_jobs, &job, portMAX_DELAY) == pdTRUE) {
+    while (next_job(job)) {
         bool ok = true;
         if (job.kind == JOB_BOOT) {
             boot(choice());
@@ -626,11 +643,30 @@ void worker(void *)
         report(job.done, ok);
         ESP_LOGD(TAG, "PSRAM free %u", static_cast<unsigned>(heap_caps_get_free_size(MALLOC_CAP_SPIRAM)));
     }
+    ESP_LOGD(TAG, "worker done");
+    vTaskDelete(nullptr);
 }
 
 bool post(const Job &job)
 {
-    return s_jobs && xQueueSend(s_jobs, &job, 0) == pdTRUE;
+    if (!s_jobs || !s_run_mtx) {
+        return false;
+    }
+    xSemaphoreTake(s_run_mtx, portMAX_DELAY);
+    bool ok = xQueueSend(s_jobs, &job, 0) == pdTRUE;
+    if (ok && !s_running) {
+        /* low priority: ready long before the first lock screen */
+        s_running = xTaskCreate(worker, "wallpaper", 4096, nullptr, 1, nullptr) == pdPASS;
+        if (!s_running) {
+            /* no worker means the queue held only this job */
+            ESP_LOGE(TAG, "no RAM for the worker, %u internal free",
+                     static_cast<unsigned>(heap_caps_get_free_size(MALLOC_CAP_INTERNAL)));
+            xQueueReset(s_jobs);
+            ok = false;
+        }
+    }
+    xSemaphoreGive(s_run_mtx);
+    return ok;
 }
 
 } // namespace
@@ -731,12 +767,9 @@ extern "C" void phone_wallpaper_start(void)
     }
     s_mtx = xSemaphoreCreateMutex();
     s_jobs = xQueueCreate(4, sizeof(Job));
+    s_run_mtx = xSemaphoreCreateMutex();
     nvs_load();
-    /* low priority: ready long before the first lock screen; PSRAM stack would be enough but the
-     * card and the NVS need an internal one */
-    if (!s_mtx || !s_jobs || xTaskCreate(worker, "wallpaper", 4096, nullptr, 1, nullptr) != pdPASS) {
+    if (!s_mtx || !s_jobs || !s_run_mtx || !post(Job{JOB_BOOT, PHONE_WALL_HOME, {}, nullptr})) {
         ESP_LOGE(TAG, "start failed");
-        return;
     }
-    post(Job{JOB_BOOT, PHONE_WALL_HOME, {}, nullptr});
 }
